@@ -5,11 +5,9 @@ rust-version.workspace = true
 edition.workspace = true
 
 [dependencies]
-async-trait = { workspace = true }
 base64 = { workspace = true }
 futures = { workspace = true }
 futures-channel = { workspace = true }
-futures-timer = { workspace = true }
 getrandom = { workspace = true }
 hex = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
@@ -30,7 +28,6 @@ features = [
     "secp256k1",
     "identify",
     "ping",
-    "wasm-bindgen",
     "macros",
     "kad",
     "request-response",
@@ -54,7 +51,6 @@ features = [
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { workspace = true, features = ["wasm_js"] }
-tracing-wasm = { workspace = true }
 wasm-bindgen = { workspace = true }
 wasm-bindgen-futures = { workspace = true }
 
@@ -66,7 +62,6 @@ features = [
     "secp256k1",
     "identify",
     "ping",
-    "wasm-bindgen",
     "macros",
     "kad",
     "webrtc-websys",

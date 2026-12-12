@@ -1,3 +1,5 @@
+#![allow(unreachable_code)]
+
 use libp2p::{
     Multiaddr, PeerId, autonat,
     core::{Endpoint, transport::PortUse},

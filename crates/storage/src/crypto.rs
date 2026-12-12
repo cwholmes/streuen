@@ -334,7 +334,7 @@ impl ConversationKey {
             .map_err(|e| StorageError::Crypto(e.to_string()))?;
         let ciphertext = cipher
             .encrypt(
-                Nonce::from_slice(&nonce),
+                &Nonce::from(nonce),
                 Payload {
                     msg: plaintext,
                     aad,
@@ -357,7 +357,7 @@ impl ConversationKey {
             .map_err(|e| StorageError::Crypto(e.to_string()))?;
         let plaintext = cipher
             .decrypt(
-                Nonce::from_slice(nonce),
+                &Nonce::from(*nonce),
                 Payload {
                     msg: ciphertext,
                     aad,
@@ -386,7 +386,7 @@ impl ConversationKey {
             .map_err(|e| StorageError::Crypto(e.to_string()))?;
         let encrypted_secret = cipher
             .encrypt(
-                Nonce::from_slice(&nonce),
+                &Nonce::from(nonce),
                 Payload {
                     msg: &self.secret,
                     aad: &aad,
@@ -453,7 +453,7 @@ impl WrappedConversationKey {
             .map_err(|e| StorageError::Crypto(e.to_string()))?;
         let mut plaintext = cipher
             .decrypt(
-                Nonce::from_slice(&self.nonce),
+                &Nonce::from(self.nonce),
                 Payload {
                     msg: self.encrypted_secret.as_ref(),
                     aad: &aad,
@@ -604,7 +604,7 @@ impl EncryptedAtRestEnvelope {
             .map_err(|e| StorageError::Crypto(e.to_string()))?;
         let ciphertext = cipher
             .encrypt(
-                Nonce::from_slice(&nonce),
+                &Nonce::from(nonce),
                 Payload {
                     msg: plaintext,
                     aad: AT_REST_FORMAT.as_bytes(),
@@ -642,7 +642,7 @@ impl EncryptedAtRestEnvelope {
             .map_err(|e| StorageError::Crypto(e.to_string()))?;
         let plaintext = cipher
             .decrypt(
-                Nonce::from_slice(&self.nonce),
+                &Nonce::from(self.nonce),
                 Payload {
                     msg: self.ciphertext.as_ref(),
                     aad: self.format.as_bytes(),

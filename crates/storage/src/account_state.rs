@@ -146,7 +146,7 @@ impl AccountStateEntry {
         let cipher = Aes256Gcm::new_from_slice(key)
             .map_err(|e| StorageError::Crypto(e.to_string()))?;
         let ciphertext = cipher
-            .encrypt(Nonce::from_slice(&nonce_bytes), plaintext.as_ref())
+            .encrypt(&Nonce::from(nonce_bytes), plaintext.as_ref())
             .map_err(|e| StorageError::Crypto(e.to_string()))?;
         Ok(EncryptedAccountEntry {
             id: self.id,
@@ -169,7 +169,7 @@ impl EncryptedAccountEntry {
         let cipher = Aes256Gcm::new_from_slice(key)
             .map_err(|e| StorageError::Crypto(e.to_string()))?;
         let plaintext = cipher
-            .decrypt(Nonce::from_slice(&self.nonce), self.ciphertext.as_ref())
+            .decrypt(&Nonce::from(self.nonce), self.ciphertext.as_ref())
             .map_err(|e| StorageError::Crypto(e.to_string()))?;
         let entry: AccountStateEntry = serde_json::from_slice(&plaintext)?;
         Ok(entry)

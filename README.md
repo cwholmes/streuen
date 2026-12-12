@@ -15,7 +15,7 @@ Instead of routing messages through a company-owned backend, peers connect direc
 
 ## Workspace Overview
 
-Streuen is organized as a Cargo workspace (Rust `1.88.0`, Edition `2024`):
+Streuen is organized as a Cargo workspace (Rust `1.100.1`, Edition `2024`):
 
 | Crate | Package Name | Description | Status |
 | :--- | :--- | :--- | :--- |
@@ -43,7 +43,7 @@ Crate-specific documentation:
 
 ### Prerequisites
 
-- [Rust](https://www.rust-lang.org/tools/install) `1.88.0` (tracked in [`.tool-versions`](./.tool-versions) if you use [asdf](https://asdf-vm.com/guide/getting-started.html))
+- [Rust](https://www.rust-lang.org/tools/install) `1.100.1` (tracked in [`.tool-versions`](./.tool-versions) if you use [asdf](https://asdf-vm.com/guide/getting-started.html) / [mise](https://mise.jdx.dev/))
 - For the web client only:
   - WASM target: `rustup target add wasm32-unknown-unknown`
   - [Trunk](https://trunkrs.dev/#install) (`asdf reshim rust` after installing if using `asdf`)

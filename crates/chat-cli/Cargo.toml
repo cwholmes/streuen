@@ -27,7 +27,6 @@ features = [
     "rsa",
     "identify",
     "ping",
-    "wasm-bindgen",
     "macros",
     "kad",
     "request-response",

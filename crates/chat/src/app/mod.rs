@@ -355,7 +355,7 @@ impl ChatApp {
     /// also invoking any registered `AppCallback` handlers.
     pub fn drain_events(&mut self) -> Vec<ToApp> {
         let mut events = Vec::new();
-        while let Ok(Some(ev)) = self.app_rx.try_next() {
+        while let Ok(ev) = self.app_rx.try_recv() {
             for cb in &self.app_callbacks {
                 cb.emit(ev.clone());
             }

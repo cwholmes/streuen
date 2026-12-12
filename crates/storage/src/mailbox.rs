@@ -32,7 +32,7 @@ impl MailboxEnvelope {
         let cipher = Aes256Gcm::new_from_slice(shared_key)
             .map_err(|e| StorageError::Crypto(e.to_string()))?;
         let ciphertext = cipher
-            .encrypt(Nonce::from_slice(&nonce), plaintext)
+            .encrypt(&Nonce::from(nonce), plaintext)
             .map_err(|e| StorageError::Crypto(e.to_string()))?;
 
         let mut hash_input = Vec::with_capacity(nonce.len() + ciphertext.len() + 8);
@@ -54,7 +54,7 @@ impl MailboxEnvelope {
         let cipher = Aes256Gcm::new_from_slice(shared_key)
             .map_err(|e| StorageError::Crypto(e.to_string()))?;
         cipher
-            .decrypt(Nonce::from_slice(&self.nonce), self.ciphertext.as_ref())
+            .decrypt(&Nonce::from(self.nonce), self.ciphertext.as_ref())
             .map_err(|e| StorageError::Crypto(e.to_string()))
     }
 }

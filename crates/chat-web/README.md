@@ -4,7 +4,7 @@ A browser-based peer-to-peer chat UI (branded in the UI as *Decentral Text*) bui
 
 ## Prerequisites
 
-- [Rust](https://www.rust-lang.org/tools/install) `1.88.0` with the WASM target installed:
+- [Rust](https://www.rust-lang.org/tools/install) `1.100.1` with the WASM target installed:
   ```sh
   rustup target add wasm32-unknown-unknown
   ```
