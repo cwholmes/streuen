@@ -8,6 +8,12 @@ pub enum ChatAppError {
     BehaviorError(#[from] libp2p::BehaviourBuilderError),
     #[error(transparent)]
     SenderError(#[from] futures_channel::mpsc::SendError),
-    #[error("Missing swarm sender.")]
+    #[error(transparent)]
+    StorageError(#[from] streuen_storage::StorageError),
+    #[error(transparent)]
+    SerializationError(#[from] serde_json::Error),
+    #[error("invalid ticket: {0}")]
+    TicketError(String),
+    #[error("missing swarm sender.")]
     MissingSender,
 }

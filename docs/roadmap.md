@@ -43,23 +43,31 @@ This document tracks what is currently implemented in Streuen and outlines the p
 
 ### Phase 2: Hash-Linked Message Storage & History Sync (`crates/storage`)
 - [ ] Convert `crates/storage` into a library crate supporting both native disk storage and browser persistence (e.g., IndexedDB for WASM).
-- [ ] Persist local user identity (`Ed25519` keypair), display profile, and contact book (`PeerId` <-> nickname).
-- [ ] Implement the append-only, hash-linked message block structure (content hash/CID, parent hash links, logical clock, Ed25519 signature).
-- [ ] Implement signature and hash-chain verification on every received block.
+- [ ] Implement the two-tier identity model (Root `UserId`, per-device Ed25519 `Keypair`/`PeerId`, and signed Identity Chain) and persist it locally.
+- [ ] Implement the append-only, hash-linked message block structure (content hash/CID, parent hash links, logical clock, device signature).
+- [ ] Implement signature, Identity Chain, and hash-chain verification on every received block.
 - [ ] Build the P2P history synchronization protocol so peers exchange conversation head hashes on connect and fetch missing blocks automatically.
 
-### Phase 3: Group Channels & Discord-Like Communities
+### Phase 3: Multi-Device Support & Improved Peer Discovery
+- [ ] Implement QR-code / Invite Link **Contact Tickets** (encoding `UserId`, address/relay hints, and one-time invite secret) for fast initial pairing.
+- [ ] Implement **Private Rotating Rendezvous Topics** (via libp2p `rendezvous` / Kademlia provider records) for privacy-preserving ongoing peer discovery.
+- [ ] Build **Device Pairing** ("Link New Device" QR flow) to authorize a phone or secondary computer onto a user's Identity Chain and bootstrap its local logs.
+- [ ] Implement private **Self-Sync** across a user's own devices, including an encrypted **Account State** CRDT log (contacts, joined channels, mute settings, read markers).
+- [ ] Add optional **Encrypted Blind Mailboxes** (store-and-forward relays) for offline 1-to-1 delivery when all of a recipient's devices are offline.
+
+### Phase 4: Group Channels & Discord-Like Communities
 - [ ] Support multi-participant conversations ("servers" / "channels") backed by per-channel Merkle DAGs replicated across channel members.
 - [ ] Use Gossipsub topics (scoped per channel) for real-time broadcast of new signed message blocks.
 - [ ] Add membership, invitation, and permission events directly into each channel's hash-linked log so channel state itself is verifiable and decentralized.
-- [ ] Support peer discovery within communities (e.g., via libp2p `rendezvous` or DHT provider records).
+- [ ] Support optional decentralized human-readable handles (e.g., DNS TXT records or community-scoped petnames).
 
-### Phase 4: Security, Privacy & Encryption
+### Phase 5: Security, Privacy & Encryption
 - [ ] Add end-to-end encryption (E2EE) for direct messages and group channels so payloads remain private even if relayed or stored across untrusted nodes.
+- [ ] Add device revocation with automatic key rotation when a linked device is lost or removed.
 - [ ] Add key verification / safety numbers / out-of-band peer verification UX.
 - [ ] Support encrypted local storage for private keys and message logs at rest.
 
-### Phase 5: Polish & Decentralized Deployment
-- [ ] Configure WebRTC/WebSocket bootstrap & relay infrastructure for reliable browser-to-browser and browser-to-CLI connectivity.
+### Phase 6: Polish & Decentralized Deployment
+- [ ] Configure WebRTC/WebSocket bootstrap & relay infrastructure for reliable browser-to-browser, mobile, and CLI connectivity.
 - [ ] Package and publish `chat-web` build artifacts directly to IPFS.
 - [ ] Add rich chat features: typing/presence indicators, message edits/deletions (represented as new signed blocks), replies, and content-addressed file/image sharing (IPFS/CIDs).

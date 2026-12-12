@@ -56,9 +56,30 @@ Because browsers cannot open arbitrary raw TCP/UDP listening sockets or send loc
 
 ## Peer Discovery & Bootstrapping
 
+### Current Implementation
+
 1. **Local LAN (Native):** `mDNS` automatically discovers other Streuen nodes on the same local network and dials them without user configuration.
 2. **Global Network Bootstrapping:** `chat-cli` currently seeds Kademlia with public libp2p bootstrap peers (`/dnsaddr/bootstrap.libp2p.io/p2p/...`) on startup and runs `kad.bootstrap()`.
 3. **Manual Connection:** Both `chat-cli` (Settings -> Dial Peer, UI scaffolded) and `chat-web` (Settings -> Connect) allow entering a `Multiaddr` (dispatched as `ToChat::AddBoostrapPeer`) or a `PeerId` (dispatched as `ToChat::Connect`).
+
+### Planned Discovery & Offline Delivery Architecture
+
+Sharing raw base58 `PeerId`s and searching the global public DHT is slow and awkward for day-to-day chat—and mobile devices behind carrier-grade NAT (CGNAT) or asleep in pockets complicate direct reachability. Streuen's target discovery model splits connectivity into **three layers**:
+
+1. **Initial Introduction — Contact Tickets / Invite Links (QR Codes):**
+   - Instead of copying a bare `PeerId`, users share a compact invite link or QR code containing their **Root `UserId`**, current **connection hints** (recent external `Multiaddr`s + preferred relay node), and an optional **one-time invite secret** (preventing unsolicited spam).
+   - Enables near-instant first-time connection without waiting for a global DHT walk.
+
+2. **Ongoing Discovery — Private Rotating Rendezvous Topics:**
+   - Once two users are contacts (or members of a channel), their clients derive an opaque, rotating discovery token from a shared secret (e.g., `hash(shared_secret || date)`).
+   - Peers advertise and discover current addresses under that opaque token using **libp2p `rendezvous`** (already enabled in `crates/chat/Cargo.toml`) or Kademlia provider records.
+   - Because the topic hash reveals nothing to outside observers, peers can seamlessly find each other across IP changes without exposing their social graph.
+   - Optional human-readable handles (such as DNS TXT records like `_streuen.alice.example` or community-scoped petnames) can be layered on top while keeping cryptographic keys as the root of trust.
+
+3. **NAT Traversal & Offline Delivery ("Blind Mailboxes"):**
+   - **Direct When Possible:** `Circuit Relay v2` + `DCUtR` hole punching upgrades relayed sessions into direct connections whenever network conditions allow. For restrictive mobile CGNATs where UDP hole punching fails, traffic continues over relays while remaining end-to-end encrypted.
+   - **Multi-Device & Group Caching:** In group channels, any online member naturally caches and serves missed Merkle DAG blocks to returning peers. For multi-device users, an always-on desktop acts as a personal sync peer for their phone (see [Identity & Multi-Device Synchronization](./identity-and-multi-device.md)).
+   - **Encrypted Blind Mailboxes (Store-and-Forward):** For 1-to-1 chats where *all* of a recipient's devices are offline simultaneously, peers can optionally drop end-to-end encrypted message envelopes at an untrusted relay, friend's node, or self-hosted mailbox. The mailbox cannot read the ciphertext and discards envelopes once delivered.
 
 ## Messaging Protocols: Current vs. Planned
 

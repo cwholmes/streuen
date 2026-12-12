@@ -3,7 +3,7 @@ use libp2p::{
     core::{Endpoint, transport::PortUse},
     dcutr, gossipsub, identify,
     identity::Keypair,
-    kad, relay, request_response,
+    kad, relay, rendezvous, request_response,
     swarm::{
         ConnectionDenied, ConnectionId, FromSwarm, NetworkBehaviour, THandler, THandlerInEvent,
         THandlerOutEvent, ToSwarm, behaviour::toggle::Toggle, dummy,
@@ -11,20 +11,23 @@ use libp2p::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use libp2p::{mdns, upnp};
-use serde::{Deserialize, Serialize};
+use streuen_storage::{ConversationId, MailboxEnvelope, MessageBlock, UserId};
 
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
 };
+
+use crate::discovery::{ContactTicket, PairingTicket};
+use crate::libp2p::protocol::{SyncRequest, SyncResponse};
 
 #[derive(NetworkBehaviour)]
 pub struct ChatBehaviour {
-    // this req/rep model isn't going to work and will be replaced by either pubsub or a custom protocol
-    pub request_response: request_response::cbor::Behaviour<ChatSendMessage, ChatMessageReceived>,
+    pub request_response: request_response::cbor::Behaviour<SyncRequest, SyncResponse>,
     relay_client: Toggle<relay::client::Behaviour>,
     pub kad: Toggle<kad::Behaviour<kad::store::MemoryStore>>,
+    pub rendezvous: rendezvous::client::Behaviour,
     pub gossipsub: gossipsub::Behaviour,
     identify: identify::Behaviour,
     dcutr: dcutr::Behaviour,
@@ -43,17 +46,16 @@ impl ChatBehaviour {
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let local_peer_id = keypair.public().to_peer_id();
 
-        let protocols = [(
-            super::CHAT_PROTOCOL,
-            request_response::ProtocolSupport::Full,
-        )];
+        let protocols = [(super::SYNC_PROTOCOL, request_response::ProtocolSupport::Full)];
 
-        let request_response = request_response::cbor::Behaviour::<
-            ChatSendMessage,
-            ChatMessageReceived,
-        >::new(protocols, request_response::Config::default());
+        let request_response = request_response::cbor::Behaviour::<SyncRequest, SyncResponse>::new(
+            protocols,
+            request_response::Config::default(),
+        );
 
         let kad = kad::Behaviour::new(local_peer_id, kad::store::MemoryStore::new(local_peer_id));
+
+        let rendezvous = rendezvous::client::Behaviour::new(keypair.clone());
 
         let mut gossipsub = gossipsub::Behaviour::new(
             gossipsub::MessageAuthenticity::Signed(keypair.clone()),
@@ -61,7 +63,6 @@ impl ChatBehaviour {
         )?;
 
         let streuen_topic = gossipsub::IdentTopic::new("streuen-topic-123");
-
         let _ = gossipsub.subscribe(&streuen_topic)?;
 
         let identify = identify::Behaviour::new(identify::Config::new(
@@ -69,7 +70,7 @@ impl ChatBehaviour {
             keypair.public(),
         ));
 
-        let dcutr = dcutr::Behaviour::new(local_peer_id.clone());
+        let dcutr = dcutr::Behaviour::new(local_peer_id);
 
         let autonat = autonat::Behaviour::new(local_peer_id, autonat::Config::default());
 
@@ -82,6 +83,7 @@ impl ChatBehaviour {
             request_response,
             relay_client: relay_client.into(),
             kad: Some(kad).into(),
+            rendezvous,
             gossipsub,
             identify,
             dcutr,
@@ -90,35 +92,113 @@ impl ChatBehaviour {
             upnp,
             #[cfg(not(target_arch = "wasm32"))]
             mdns,
-            inner: InnerChatBehavior {
-                queue: Arc::new(Mutex::new(VecDeque::new())),
-            },
+            inner: InnerChatBehavior::new(),
         })
     }
 }
 
+/// Commands dispatched from UI / `ChatApp` to the background libp2p swarm loop.
 #[derive(Clone, Debug)]
 pub enum ToChat {
     ListenOn(Multiaddr),
     AddBoostrapPeer(Multiaddr),
     Connect(PeerId),
+    DialAddr(Multiaddr),
+    ConnectContactTicket(ContactTicket),
+    RedeemPairingTicket(PairingTicket),
+    BroadcastBlock {
+        conversation_id: ConversationId,
+        block: MessageBlock,
+        recipient_user: Option<UserId>,
+    },
+    BroadcastAccountState,
+    BroadcastProfile {
+        display_name: String,
+    },
+    SendChannelInvite {
+        conversation_id: ConversationId,
+        channel_name: String,
+        invitee_user_id: UserId,
+    },
+    SyncAllPeers,
+    PublishPrivateDiscovery {
+        rendezvous_peer: Option<PeerId>,
+        shared_secret: [u8; 32],
+    },
+    StoreMailboxEnvelope {
+        mailbox_peer: PeerId,
+        envelope: MailboxEnvelope,
+    },
+    FetchMailboxEnvelopes {
+        mailbox_peer: PeerId,
+    },
     SendMessage(PeerId, String),
+    Shutdown,
 }
 
 #[derive(Clone, Debug)]
 pub enum ChatToSwarm {
     ListenOn(Multiaddr),
     AddBoostrapPeer(Multiaddr),
+    DialAddr(Multiaddr),
+    ConnectContactTicket(ContactTicket),
+    RedeemPairingTicket(PairingTicket),
+    BroadcastBlock {
+        conversation_id: ConversationId,
+        block: MessageBlock,
+        recipient_user: Option<UserId>,
+    },
+    BroadcastAccountState,
+    BroadcastProfile {
+        display_name: String,
+    },
+    SendChannelInvite {
+        conversation_id: ConversationId,
+        channel_name: String,
+        invitee_user_id: UserId,
+    },
+    SyncAllPeers,
+    PublishPrivateDiscovery {
+        rendezvous_peer: Option<PeerId>,
+        shared_secret: [u8; 32],
+    },
+    StoreMailboxEnvelope {
+        mailbox_peer: PeerId,
+        envelope: MailboxEnvelope,
+    },
+    FetchMailboxEnvelopes {
+        mailbox_peer: PeerId,
+    },
+    SendMessage(PeerId, String),
+    Shutdown,
 }
 
 #[derive(Clone)]
 pub struct InnerChatBehavior {
     queue: Arc<Mutex<VecDeque<ToChat>>>,
+    waker: Arc<Mutex<Option<Waker>>>,
 }
 
 impl InnerChatBehavior {
+    pub fn new() -> Self {
+        Self {
+            queue: Arc::new(Mutex::new(VecDeque::new())),
+            waker: Arc::new(Mutex::new(None)),
+        }
+    }
+
     pub fn send(&mut self, event: ToChat) {
         self.queue.lock().unwrap().push_back(event);
+        let waker = self.waker.lock().unwrap().take();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+impl Default for InnerChatBehavior {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -159,46 +239,75 @@ impl NetworkBehaviour for InnerChatBehavior {
 
     fn poll(
         &mut self,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
     ) -> Poll<ToSwarm<Self::ToSwarm, THandlerInEvent<Self>>> {
         let mut queue = self.queue.lock().unwrap();
         if let Some(event) = queue.pop_front() {
-            match event {
-                ToChat::ListenOn(addr) => {
-                    return Poll::Ready(ToSwarm::GenerateEvent(ChatToSwarm::ListenOn(addr)));
-                }
+            let to_swarm = match event {
+                ToChat::ListenOn(addr) => ToSwarm::GenerateEvent(ChatToSwarm::ListenOn(addr)),
                 ToChat::AddBoostrapPeer(addr) => {
-                    return Poll::Ready(ToSwarm::GenerateEvent(ChatToSwarm::AddBoostrapPeer(addr)));
+                    ToSwarm::GenerateEvent(ChatToSwarm::AddBoostrapPeer(addr))
                 }
-                ToChat::Connect(peer_id) => {
-                    return Poll::Ready(ToSwarm::Dial {
-                        opts: peer_id.into(),
-                    });
+                ToChat::Connect(peer_id) => ToSwarm::Dial {
+                    opts: peer_id.into(),
+                },
+                ToChat::DialAddr(addr) => ToSwarm::GenerateEvent(ChatToSwarm::DialAddr(addr)),
+                ToChat::ConnectContactTicket(ticket) => {
+                    ToSwarm::GenerateEvent(ChatToSwarm::ConnectContactTicket(ticket))
+                }
+                ToChat::RedeemPairingTicket(ticket) => {
+                    ToSwarm::GenerateEvent(ChatToSwarm::RedeemPairingTicket(ticket))
+                }
+                ToChat::BroadcastBlock {
+                    conversation_id,
+                    block,
+                    recipient_user,
+                } => ToSwarm::GenerateEvent(ChatToSwarm::BroadcastBlock {
+                    conversation_id,
+                    block,
+                    recipient_user,
+                }),
+                ToChat::BroadcastAccountState => {
+                    ToSwarm::GenerateEvent(ChatToSwarm::BroadcastAccountState)
+                }
+                ToChat::BroadcastProfile { display_name } => {
+                    ToSwarm::GenerateEvent(ChatToSwarm::BroadcastProfile { display_name })
+                }
+                ToChat::SendChannelInvite {
+                    conversation_id,
+                    channel_name,
+                    invitee_user_id,
+                } => ToSwarm::GenerateEvent(ChatToSwarm::SendChannelInvite {
+                    conversation_id,
+                    channel_name,
+                    invitee_user_id,
+                }),
+                ToChat::SyncAllPeers => ToSwarm::GenerateEvent(ChatToSwarm::SyncAllPeers),
+                ToChat::PublishPrivateDiscovery {
+                    rendezvous_peer,
+                    shared_secret,
+                } => ToSwarm::GenerateEvent(ChatToSwarm::PublishPrivateDiscovery {
+                    rendezvous_peer,
+                    shared_secret,
+                }),
+                ToChat::StoreMailboxEnvelope {
+                    mailbox_peer,
+                    envelope,
+                } => ToSwarm::GenerateEvent(ChatToSwarm::StoreMailboxEnvelope {
+                    mailbox_peer,
+                    envelope,
+                }),
+                ToChat::FetchMailboxEnvelopes { mailbox_peer } => {
+                    ToSwarm::GenerateEvent(ChatToSwarm::FetchMailboxEnvelopes { mailbox_peer })
                 }
                 ToChat::SendMessage(peer_id, message) => {
-                    // let request = behaviour::ChatSendMessage {
-                    //     message_id: 1,
-                    //     message,
-                    // };
-                    // swarm
-                    //     .behaviour_mut()
-                    //     .request_response
-                    //     .send_request(&peer_id, request);
-                    tracing::debug!("Sending message to peer [{peer_id}]: {message}")
+                    ToSwarm::GenerateEvent(ChatToSwarm::SendMessage(peer_id, message))
                 }
-            }
+                ToChat::Shutdown => ToSwarm::GenerateEvent(ChatToSwarm::Shutdown),
+            };
+            return Poll::Ready(to_swarm);
         }
+        *self.waker.lock().unwrap() = Some(cx.waker().clone());
         Poll::Pending
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-pub struct ChatSendMessage {
-    pub message_id: u8,
-    pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-pub struct ChatMessageReceived {
-    message_id: u8,
 }

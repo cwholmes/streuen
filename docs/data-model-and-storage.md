@@ -53,10 +53,10 @@ Each persisted entry in a conversation log includes:
 | **`id` (Content Hash / CID)** | Cryptographic hash (e.g., SHA-256 / Multihash) of the canonical serialized block header and payload. Uniquely identifies the message. |
 | **`conversation_id`** | Identifier for the direct message thread or group channel. |
 | **`parents`** | One or more content hashes of the preceding message block(s) known to the author when writing this message (empty for the genesis block). |
-| **`author`** | Sender's libp2p `PeerId` (derived from their Ed25519 public key). |
+| **`author_user_id` & `author_device`** | Sender's Root `UserId` plus the signing device's libp2p `PeerId` (verifiable via the sender's [Identity Chain](./identity-and-multi-device.md)). |
 | **`lamport_clock` / `timestamp`** | Logical clock (for deterministic causal ordering across peers) plus wall-clock timestamp for display. |
-| **`payload`** | Message content (text, edits, reactions, membership events, or references to attachments)—encrypted in transit and planned for end-to-end encryption at rest/in-log. |
-| **`signature`** | Ed25519 signature over the block contents, verifiable against `author`'s public key. |
+| **`payload`** | Message content (`Text`, `Edit`, `Reaction`) encrypted end-to-end as `MessagePayload::Encrypted` (**AES-256-GCM** with per-message HKDF-SHA512 key + bound AAD), or structural `Genesis`/`InviteMember` events. See [Security & Post-Quantum E2EE](./security-and-encryption.md). |
+| **`signature` & `pq_signature`** | Hybrid **Ed25519 + ML-DSA-65 (NIST FIPS 204)** signatures over the canonical block body, verifiable against `author_device`'s public keys in `author_user_id`'s Identity Chain. |
 
 ---
 
@@ -94,12 +94,14 @@ sequenceDiagram
 
 ---
 
-## Identity & Key Persistence
+## Identity, Multi-Device & Key Persistence
 
-In Streuen, identity is rooted in an **Ed25519 keypair**:
-- The public key deterministically produces the user's `PeerId`.
-- **Current behavior:** `ChatApp::new` in `crates/chat/src/app/mod.rs` generates a fresh ephemeral keypair (`Keypair::generate_ed25519()`) on every launch.
-- **Planned behavior:** `crates/storage` will securely persist the local user's keypair, display name, contact list (peer nicknames mapped to `PeerId`s), and conversation logs inside the platform data directory (native) or IndexedDB/browser storage (WASM).
+In Streuen, identity is rooted in **Ed25519 cryptographic keys**:
+- **Current behavior:** `ChatApp::new` in `crates/chat/src/app/mod.rs` generates a single ephemeral keypair (`Keypair::generate_ed25519()`) and `PeerId` on every launch.
+- **Planned behavior:** Streuen adopts a **two-tier identity model** separating a persistent **Root `UserId`** from per-device libp2p `PeerId`s (see [Identity & Multi-Device Synchronization](./identity-and-multi-device.md)). `crates/storage` will securely persist:
+  1. The local device's Ed25519 `Keypair` and the user's signed **Identity Chain** (authorized/revoked devices).
+  2. A private, encrypted **Account State** CRDT log replicated only across the user's own devices (contacts, nicknames, joined channels, mute settings, and read pointers).
+  3. All local **conversation Merkle DAGs** inside the platform data directory (native) or IndexedDB/browser storage (WASM).
 
 ---
 

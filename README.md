@@ -19,16 +19,18 @@ Streuen is organized as a Cargo workspace (Rust `1.88.0`, Edition `2024`):
 
 | Crate | Package Name | Description | Status |
 | :--- | :--- | :--- | :--- |
-| [`crates/chat`](./crates/chat/) | `streuen-chat` | Shared core chat engine and cross-platform libp2p swarm (`native` + `wasm32`) | In Progress |
-| [`crates/chat-cli`](./crates/chat-cli/) | `streuen-chat-cli` | Terminal UI (TUI) chat client built with [Ratatui](https://ratatui.rs/) and Tokio | In Progress |
-| [`crates/chat-web`](./crates/chat-web/) | `streuen-chat-web` | Browser UI built with [Yew](https://yew.rs/) (Rust/WASM), designed for IPFS deployment | In Progress |
-| [`crates/storage`](./crates/storage/) | `storage` | Local persistence layer for hash-linked conversation logs and peer state | Placeholder |
+| [`crates/chat`](./crates/chat/) | `streuen-chat` | Core chat engine, discovery tickets, multi-device pairing, Merkle DAG sync, and cross-platform libp2p swarm (`native` + `wasm32`) | Active |
+| [`crates/chat-cli`](./crates/chat-cli/) | `streuen-chat-cli` | Terminal UI (TUI) chat client built with [Ratatui](https://ratatui.rs/), Tokio, and persistent `FileStorage` | Active |
+| [`crates/chat-web`](./crates/chat-web/) | `streuen-chat-web` | Browser UI built with [Yew](https://yew.rs/) (Rust/WASM), designed for IPFS deployment | Active |
+| [`crates/storage`](./crates/storage/) | `streuen-storage` | Two-tier Identity Chain, signed Merkle DAG message logs, CRDT Account State, Blind Mailboxes, and pluggable persistence | Active |
 
 ## Documentation
 
 - [**Architecture**](./docs/architecture.md) — Workspace structure, component boundaries, event flow, and native vs. WASM design.
 - [**Data Model & Storage**](./docs/data-model-and-storage.md) — Hash-linked (blockchain-like) message logs, cryptographic verification, and peer-to-peer history synchronization.
-- [**Networking & Connectivity**](./docs/networking.md) — libp2p transports, peer discovery, NAT traversal, and messaging protocols.
+- [**Identity & Multi-Device Sync**](./docs/identity-and-multi-device.md) — Two-tier identity (Root `UserId` + per-device `PeerId`s), device pairing, revocation, and computer/phone history synchronization.
+- [**Security & Post-Quantum E2EE**](./docs/security-and-encryption.md) — Hybrid X25519 + ML-KEM-1024 key encapsulation, Ed25519 + ML-DSA-65 signatures, AES-256-GCM message encryption, Argon2id at-rest storage, and threat model.
+- [**Networking & Connectivity**](./docs/networking.md) — libp2p transports, contact tickets, private rendezvous discovery, NAT traversal, and offline delivery.
 - [**Roadmap & Status**](./docs/roadmap.md) — What is currently implemented, known gaps, and planned milestones.
 
 Crate-specific documentation:

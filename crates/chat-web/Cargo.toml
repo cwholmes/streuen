@@ -14,6 +14,7 @@ futures-timer = { workspace = true }
 getrandom = { workspace = true, features = ["wasm_js"] }
 serde = { workspace = true, features = ["derive"] }
 streuen-chat = { workspace = true }
+streuen-storage = { workspace = true }
 tracing = { workspace = true }
 tracing-wasm = { workspace = true }
 wasm-bindgen = { workspace = true }

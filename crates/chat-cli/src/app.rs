@@ -1,11 +1,15 @@
+use std::str::FromStr;
+
 use crate::{
-    event::EventHandler,
-    ui::{self, Handler},
+    config::ProjectConfig,
+    event::{AppEvent, Event, EventHandler},
+    ui::{self, ActiveTab, Handler},
 };
 
+use libp2p::multiaddr::Protocol;
 use ratatui::DefaultTerminal;
-
-use streuen_chat::app::ToChat;
+use streuen_chat::{ContactTicket, PairingTicket, app::ToChat};
+use streuen_storage::{FileStorage, UserId};
 
 /// Application.
 pub struct App {
@@ -13,16 +17,27 @@ pub struct App {
     pub running: bool,
     /// Event handler.
     pub events: EventHandler,
-    /// Chat App
+    /// Core P2P Chat App.
     pub chat_app: streuen_chat::ChatApp,
-    /// UI component state
+    /// UI component state.
     pub ui_state: ui::State,
 }
 
 impl App {
-    /// Constructs a new instance of [`App`].
-    pub fn new() -> color_eyre::Result<Self> {
-        let chat_app = streuen_chat::ChatApp::new("Me".to_string())?;
+    /// Constructs a new instance of [`App`] backed by persistent `FileStorage`.
+    pub fn new(project_config: &ProjectConfig) -> color_eyre::Result<Self> {
+        let storage = FileStorage::new(project_config.data_dir());
+        let mut chat_app = streuen_chat::ChatApp::with_storage(
+            "Me".to_string(),
+            "CLI".to_string(),
+            Box::new(storage),
+        )?;
+
+        // Seed a default #general channel on a brand-new account so the Channels tab is immediately usable.
+        if chat_app.channels().is_empty() && chat_app.contacts().is_empty() {
+            let _ = chat_app.create_channel("general".to_string());
+        }
+
         let ui_state = ui::State::new(&chat_app);
         Ok(Self {
             running: true,
@@ -49,7 +64,7 @@ impl App {
                 .chat_dispatch(ToChat::AddBoostrapPeer(bootstrap_addr));
         }
 
-        // Listen on all interfaces and whatever port the OS assigns
+        // Listen on all interfaces and whatever port the OS assigns.
         self.chat_app
             .chat_dispatch(ToChat::ListenOn("/ip4/0.0.0.0/udp/0/quic-v1".parse()?));
         self.chat_app
@@ -60,11 +75,291 @@ impl App {
             let event = self.events.next().await?;
             if event.should_quit() {
                 self.quit();
-            } else {
-                self.ui_state.handle(&mut self.events.sender(), event)?;
+                continue;
+            }
+
+            match event {
+                Event::Tick => {
+                    let swarm_events = self.chat_app.drain_events();
+                    if !swarm_events.is_empty() {
+                        self.ui_state.sync_from_app(&self.chat_app, &swarm_events);
+                    }
+                }
+                Event::App(app_event) => {
+                    self.handle_app_event(app_event);
+                }
+                other => {
+                    self.ui_state.handle(&mut self.events.sender(), other)?;
+                }
             }
         }
         Ok(())
+    }
+
+    pub fn handle_app_event(&mut self, event: AppEvent) {
+        match event {
+            AppEvent::Quit => self.quit(),
+            AppEvent::CopyContactTicket => match self.chat_app.create_contact_ticket() {
+                Ok(ticket) => match ticket.encode() {
+                    Ok(encoded) => {
+                        let status = match cli_clipboard::set_contents(encoded.clone()) {
+                            Ok(_) => format!("Copied Contact Ticket ({} chars)", encoded.len()),
+                            Err(_) => format!("Contact Ticket: {encoded}"),
+                        };
+                        self.ui_state.set_status(status);
+                    }
+                    Err(e) => self
+                        .ui_state
+                        .set_status(format!("Ticket encode failed: {e}")),
+                },
+                Err(e) => self
+                    .ui_state
+                    .set_status(format!("Ticket creation failed: {e}")),
+            },
+            AppEvent::CopyDevicePeerId => {
+                let pid = self.chat_app.device_peer_id().to_base58();
+                let status = match cli_clipboard::set_contents(pid.clone()) {
+                    Ok(_) => format!("Copied Device PeerId: {pid}"),
+                    Err(_) => format!("Failed to copy PeerId: {pid}"),
+                };
+                self.ui_state.set_status(status);
+            }
+            AppEvent::CreateAndCopyPairingTicket => match self.chat_app.create_pairing_ticket() {
+                Ok(ticket) => match ticket.encode() {
+                    Ok(encoded) => {
+                        let status = match cli_clipboard::set_contents(encoded.clone()) {
+                            Ok(_) => "Copied Pairing Ticket (valid 5 min)".to_string(),
+                            Err(_) => format!("Pairing Ticket: {encoded}"),
+                        };
+                        self.ui_state.set_status(status);
+                    }
+                    Err(e) => self
+                        .ui_state
+                        .set_status(format!("Pairing encode failed: {e}")),
+                },
+                Err(e) => self
+                    .ui_state
+                    .set_status(format!("Pairing ticket failed: {e}")),
+            },
+            AppEvent::ConnectInput(raw) => {
+                let input = raw.trim();
+                if input.is_empty() {
+                    return;
+                }
+                if let Ok(contact_ticket) = ContactTicket::decode(input) {
+                    let name = contact_ticket.display_name.clone();
+                    let uid = contact_ticket.user_id.clone();
+                    match self.chat_app.add_contact_ticket(contact_ticket) {
+                        Ok(_) => {
+                            self.ui_state.sync_from_app(&self.chat_app, &[]);
+                            self.ui_state.select_dm_contact(&uid);
+                            self.ui_state
+                                .set_status(format!("Added & dialing contact @{name}"));
+                        }
+                        Err(e) => self.ui_state.set_status(format!("Contact error: {e}")),
+                    }
+                } else if let Ok(pairing_ticket) = PairingTicket::decode(input) {
+                    self.chat_app.pair_with_ticket(pairing_ticket);
+                    self.ui_state
+                        .set_status("Redeeming pairing ticket & syncing account...".to_string());
+                } else if let Ok(addr) = libp2p::Multiaddr::from_str(input) {
+                    self.chat_app.chat_dispatch(ToChat::DialAddr(addr.clone()));
+                    self.ui_state.set_status(format!("Dialing {addr}"));
+                } else if let Ok(peer_id) = libp2p::PeerId::from_str(input) {
+                    self.chat_app.chat_dispatch(ToChat::Connect(peer_id));
+                    self.ui_state.set_status(format!("Connecting to {peer_id}"));
+                } else {
+                    self.ui_state.set_status(
+                        "Invalid input: expected Contact Ticket, Pairing Ticket, Multiaddr, or PeerId"
+                            .to_string(),
+                    );
+                }
+            }
+            AppEvent::AddDmContact { target, nickname } => {
+                let target_trimmed = target.trim();
+                let nick_trimmed = nickname.trim();
+                if target_trimmed.is_empty() {
+                    return;
+                }
+
+                if let Ok(mut ticket) = ContactTicket::decode(target_trimmed) {
+                    if !nick_trimmed.is_empty() {
+                        ticket.display_name = nick_trimmed.to_string();
+                    }
+                    let name = ticket.display_name.clone();
+                    let uid = ticket.user_id.clone();
+                    match self.chat_app.add_contact_ticket(ticket) {
+                        Ok(_) => {
+                            self.ui_state.sync_from_app(&self.chat_app, &[]);
+                            self.ui_state.select_dm_contact(&uid);
+                            self.ui_state
+                                .set_status(format!("Added @{name} to Direct Messages & dialing"));
+                        }
+                        Err(e) => self.ui_state.set_status(format!("Add contact failed: {e}")),
+                    }
+                } else if let Ok(addr) = libp2p::Multiaddr::from_str(target_trimmed) {
+                    let peer_id = addr.iter().find_map(|p| match p {
+                        Protocol::P2p(pid) => Some(pid),
+                        _ => None,
+                    });
+                    let uid_str = peer_id
+                        .map(|p| p.to_base58())
+                        .unwrap_or_else(|| target_trimmed.to_string());
+                    match UserId::from_str(&uid_str) {
+                        Ok(uid) => {
+                            let name = if nick_trimmed.is_empty() {
+                                uid.short()
+                            } else {
+                                nick_trimmed.to_string()
+                            };
+                            match self.chat_app.add_manual_contact(
+                                uid.clone(),
+                                name.clone(),
+                                vec![addr],
+                                peer_id,
+                            ) {
+                                Ok(_) => {
+                                    self.ui_state.sync_from_app(&self.chat_app, &[]);
+                                    self.ui_state.select_dm_contact(&uid);
+                                    self.ui_state
+                                        .set_status(format!("Added @{name} & dialing address"));
+                                }
+                                Err(e) => {
+                                    self.ui_state.set_status(format!("Add contact failed: {e}"))
+                                }
+                            }
+                        }
+                        Err(e) => self.ui_state.set_status(format!("Invalid address: {e}")),
+                    }
+                } else if let Ok(peer_id) = libp2p::PeerId::from_str(target_trimmed) {
+                    match UserId::from_str(&peer_id.to_base58()) {
+                        Ok(uid) => {
+                            let name = if nick_trimmed.is_empty() {
+                                uid.short()
+                            } else {
+                                nick_trimmed.to_string()
+                            };
+                            match self.chat_app.add_manual_contact(
+                                uid.clone(),
+                                name.clone(),
+                                Vec::new(),
+                                Some(peer_id),
+                            ) {
+                                Ok(_) => {
+                                    self.ui_state.sync_from_app(&self.chat_app, &[]);
+                                    self.ui_state.select_dm_contact(&uid);
+                                    self.ui_state
+                                        .set_status(format!("Added @{name} & connecting to peer"));
+                                }
+                                Err(e) => {
+                                    self.ui_state.set_status(format!("Add contact failed: {e}"))
+                                }
+                            }
+                        }
+                        Err(e) => self.ui_state.set_status(format!("Invalid PeerId: {e}")),
+                    }
+                } else if let Ok(uid) = UserId::from_str(target_trimmed) {
+                    let name = if nick_trimmed.is_empty() {
+                        uid.short()
+                    } else {
+                        nick_trimmed.to_string()
+                    };
+                    match self
+                        .chat_app
+                        .add_manual_contact(uid.clone(), name.clone(), Vec::new(), None)
+                    {
+                        Ok(_) => {
+                            self.ui_state.sync_from_app(&self.chat_app, &[]);
+                            self.ui_state.select_dm_contact(&uid);
+                            self.ui_state
+                                .set_status(format!("Added @{name} to Direct Messages"));
+                        }
+                        Err(e) => self.ui_state.set_status(format!("Add contact failed: {e}")),
+                    }
+                } else {
+                    self.ui_state
+                        .set_status("Could not parse contact identifier".to_string());
+                }
+            }
+            AppEvent::RemoveContact(user_id) => match self.chat_app.remove_contact(user_id) {
+                Ok(_) => {
+                    self.ui_state.sync_from_app(&self.chat_app, &[]);
+                    self.ui_state
+                        .set_status("Removed contact from Direct Messages".to_string());
+                }
+                Err(e) => self.ui_state.set_status(format!("Remove failed: {e}")),
+            },
+            AppEvent::CreateChannel(name) => match self.chat_app.create_channel(name.clone()) {
+                Ok((conv_id, _)) => {
+                    self.ui_state.sync_from_app(&self.chat_app, &[]);
+                    self.ui_state.select_channel(&conv_id);
+                    self.ui_state.select_tab(ActiveTab::Channels);
+                    let clean = name.trim().trim_start_matches('#');
+                    self.ui_state.set_status(format!("Created channel #{clean}"));
+                }
+                Err(e) => self
+                    .ui_state
+                    .set_status(format!("Create channel failed: {e}")),
+            },
+            AppEvent::LeaveChannel(conv_id) => match self.chat_app.leave_channel(conv_id) {
+                Ok(_) => {
+                    self.ui_state.sync_from_app(&self.chat_app, &[]);
+                    self.ui_state.set_status("Left channel".to_string());
+                }
+                Err(e) => self
+                    .ui_state
+                    .set_status(format!("Leave channel failed: {e}")),
+            },
+            AppEvent::InviteUserToChannel {
+                conversation_id,
+                channel_name,
+                invitee_user_id,
+                invitee_nickname,
+            } => {
+                let online = self.chat_app.is_user_online(&invitee_user_id);
+                match self.chat_app.invite_user_to_channel(
+                    conversation_id,
+                    channel_name.clone(),
+                    invitee_user_id,
+                ) {
+                    Ok(_) => {
+                        self.ui_state.sync_from_app(&self.chat_app, &[]);
+                        let delivery = if online {
+                            "invite sent over P2P"
+                        } else {
+                            "recorded in DAG; will sync when online"
+                        };
+                        self.ui_state.set_status(format!(
+                            "Invited @{invitee_nickname} to #{channel_name} ({delivery})"
+                        ));
+                    }
+                    Err(e) => self.ui_state.set_status(format!("Invite failed: {e}")),
+                }
+            }
+            AppEvent::SetDisplayName(name) => match self.chat_app.set_display_name(name.clone()) {
+                Ok(_) => {
+                    self.ui_state.sync_from_app(&self.chat_app, &[]);
+                    self.ui_state
+                        .set_status(format!("Display name updated to \"{name}\""));
+                }
+                Err(e) => self.ui_state.set_status(format!("Name update failed: {e}")),
+            },
+            AppEvent::SendMessage {
+                conversation_id,
+                text,
+                recipient_user,
+            } => {
+                match self
+                    .chat_app
+                    .send_text_message(conversation_id, text, recipient_user)
+                {
+                    Ok(_) => {
+                        self.ui_state.sync_from_app(&self.chat_app, &[]);
+                    }
+                    Err(e) => self.ui_state.set_status(format!("Send failed: {e}")),
+                }
+            }
+        }
     }
 
     /// Set running to false to quit the application.

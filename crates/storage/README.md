@@ -1,20 +1,20 @@
-# `storage` (`crates/storage`)
+# `streuen-storage` (`crates/storage`)
 
-`crates/storage` is reserved for Streuen's decentralized local persistence layer.
+`streuen-storage` is Streuen's decentralized local persistence and cryptographic data-model library.
 
-> **Status:** Currently an empty placeholder crate (`fn main()`) awaiting implementation.
+## Modules
 
-## Planned Responsibilities
+- **`src/hash.rs` (`ContentHash`)** — 32-byte SHA-256 content hashes with hex serialization.
+- **`src/identity.rs` (`UserId`, `IdentityChain`, `IdentityEntry`, `IdentityAction`, `AuthorizedDevice`)** — Two-tier identity model separating a persistent Root `UserId` from per-device Ed25519 `PeerId`s via a cryptographically verified append-only Identity Chain (Genesis, AuthorizeDevice, RevokeDevice, and chain merge).
+- **`src/dag.rs` (`ConversationId`, `MessageBlock`, `MessagePayload`, `ConversationLog`)** — Content-addressed, signed Merkle DAG conversation logs with automatic concurrent-fork merging, head-hash diffing, missing-ancestor queries, and deterministic topological ordering.
+- **`src/account_state.rs` (`AccountStateLog`, `AccountStateOp`, `AccountStateView`, `ContactRecord`, `EncryptedAccountEntry`)** — Private CRDT log synced across a user's own devices (contacts, nicknames, channels, mute flags, read markers) with AES-256-GCM entry encryption.
+- **`src/mailbox.rs` (`MailboxEnvelope`, `MailboxStore`)** — End-to-end encrypted AES-256-GCM envelopes and in-memory queue for untrusted Blind Mailbox store-and-forward relays.
+- **`src/store.rs` (`StorageBackend`, `MemoryStorage`, `FileStorage`, `LocalStore`)** — Pluggable persistence (`FileStorage` atomic JSON writes on native; `MemoryStorage` for WASM and tests) managing local identity, known peer chains, conversation logs, and account state.
 
-Because Streuen has no central server storing chat history, each peer maintains its own verified local copy of every conversation it participates in:
+## Running Tests
 
-1. **Hash-Linked Message Store (Merkle DAG / Blockchain-Style Log):**
-   - Persist signed, content-addressed message blocks linked by parent hashes (`multihash`).
-   - Support fast head-hash lookup, ancestor traversal, and missing-block queries for peer-to-peer synchronization.
-2. **Identity & Contact Persistence:**
-   - Store the local user's Ed25519 `Keypair`, profile metadata, and known peers (`PeerId` <-> display names and last-known `Multiaddr`s).
-3. **Cross-Platform Backends:**
-   - Native filesystem-backed storage for `streuen-chat-cli` (and future desktop clients).
-   - Browser-compatible storage (e.g., IndexedDB) for `streuen-chat-web` (`wasm32-unknown-unknown`).
+```sh
+cargo test -p streuen-storage
+```
 
-See [`docs/data-model-and-storage.md`](../../docs/data-model-and-storage.md) for the full design specification.
+See [`docs/data-model-and-storage.md`](../../docs/data-model-and-storage.md) and [`docs/identity-and-multi-device.md`](../../docs/identity-and-multi-device.md) for the full architecture.

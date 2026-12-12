@@ -1,50 +1,32 @@
-use libp2p::{PeerId, identity::Keypair};
+use libp2p::PeerId;
+use streuen_storage::UserId;
 
-#[derive(Clone, Debug)]
-pub struct CurrentUser {
-    user: User,
-    keypair: Keypair,
-}
-
-#[derive(Clone, Debug)]
+/// Lightweight view of a Streuen user combining their Root `UserId` with a current device `PeerId`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct User {
     name: String,
+    user_id: UserId,
     peer_id: PeerId,
 }
 
 impl User {
-    pub fn new(name: String, peer_id: PeerId) -> Self {
-        Self { name, peer_id }
-    }
-
-    pub fn peer_id(&self) -> PeerId {
-        self.peer_id.clone()
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct Users {
-    users: Vec<User>,
-    current_user: CurrentUser,
-}
-
-impl Users {
-    pub fn new(current_user: User, keypair: Keypair) -> Self {
-        let current_user = CurrentUser {
-            user: current_user,
-            keypair,
-        };
-
-        let mut users = Vec::new();
-        users.push(current_user.user.clone());
-
+    pub fn new(name: String, user_id: UserId, peer_id: PeerId) -> Self {
         Self {
-            users,
-            current_user,
+            name,
+            user_id,
+            peer_id,
         }
     }
 
-    pub(crate) fn current_user(&self) -> User {
-        self.current_user.user.clone()
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn user_id(&self) -> &UserId {
+        &self.user_id
+    }
+
+    pub fn peer_id(&self) -> PeerId {
+        self.peer_id
     }
 }

@@ -2,166 +2,546 @@ use crossterm::event::{Event as CrosstermEvent, KeyCode, KeyEvent, KeyModifiers}
 use ratatui::{
     buffer::Buffer,
     layout::{Constraint, Direction, Layout, Rect},
-    widgets::Widget,
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Paragraph, Widget},
 };
+use streuen_chat::app::ToApp;
+use streuen_storage::{ConversationId, UserId};
 
 use crate::event::{self, AppEvent, EventSender};
 
-mod chats;
+pub mod channels;
+mod chat_view;
+pub mod direct_messages;
+mod help;
 mod home;
+mod input;
 mod nav;
 mod settings;
 
-pub enum NavSection {
-    Home(home::Home),
-    Chats(chats::Chats),
-    Settings(settings::Settings),
-    Help,
+const TAB_COUNT: usize = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActiveTab {
+    Home = 0,
+    DirectMessages = 1,
+    Channels = 2,
+    Settings = 3,
+    Help = 4,
 }
 
-impl Handler for NavSection {
-    fn handle_key(&mut self, event_sender: &mut EventSender, key_event: KeyEvent) -> color_eyre::Result<()> {
-        match self {
-            NavSection::Home(section) => section.handle_key(event_sender, key_event),
-            NavSection::Chats(section) => section.handle_key(event_sender, key_event),
-            NavSection::Settings(section) => section.handle_key(event_sender, key_event),
-            NavSection::Help => { Ok(()) }
-        }
-    }
-}
-
-impl NavSection {
-    pub fn index(&self) -> usize {
-        match self {
-            NavSection::Home(_) => 0,
-            NavSection::Chats(_) => 1,
-            NavSection::Settings(_) => 2,
-            NavSection::Help => 3,
+impl ActiveTab {
+    pub fn from_index(idx: usize) -> Self {
+        match idx % TAB_COUNT {
+            0 => Self::Home,
+            1 => Self::DirectMessages,
+            2 => Self::Channels,
+            3 => Self::Settings,
+            _ => Self::Help,
         }
     }
 
-    pub fn prev(&self, state: &State) -> NavSection {
-        match self {
-            NavSection::Home(_) => NavSection::Help,
-            NavSection::Chats(_) => NavSection::Home(Default::default()),
-            NavSection::Settings(_) => NavSection::Chats(Default::default()),
-            NavSection::Help => {
-                NavSection::Settings(settings::Settings::new(state.local_peer_id.clone()))
-            }
-        }
-    }
-
-    pub fn next(&self, state: &State) -> NavSection {
-        match self {
-            NavSection::Home(_) => NavSection::Chats(Default::default()),
-            NavSection::Chats(_) => {
-                NavSection::Settings(settings::Settings::new(state.local_peer_id.clone()))
-            }
-            NavSection::Settings(_) => NavSection::Help,
-            NavSection::Help => NavSection::Home(Default::default()),
-        }
-    }
-}
-
-impl Default for NavSection {
-    fn default() -> Self {
-        NavSection::Home(Default::default())
-    }
-}
-
-impl Widget for &NavSection {
-    fn render(self, area: Rect, buf: &mut Buffer) {
-        match self {
-            NavSection::Home(section) => section.render(area, buf),
-            NavSection::Chats(section) => section.render(area, buf),
-            NavSection::Settings(section) => section.render(area, buf),
-            NavSection::Help => {}
-        }
+    pub fn index(self) -> usize {
+        self as usize
     }
 }
 
 pub trait Handler {
-    fn handle(&mut self, event_sender: &mut EventSender, event: event::Event) -> color_eyre::Result<()> {
+    fn handle(
+        &mut self,
+        event_sender: &mut EventSender,
+        event: event::Event,
+    ) -> color_eyre::Result<()> {
         match event {
             event::Event::App(_) => Ok(()),
             event::Event::Tick => Ok(()),
             event::Event::Crossterm(crossterm_event) => match crossterm_event {
-                CrosstermEvent::Key(key_event) => {
-                    self.handle_key(event_sender, key_event)
-                }
+                CrosstermEvent::Key(key_event) => self.handle_key(event_sender, key_event),
                 _ => Ok(()),
             },
         }
     }
 
-    fn handle_key(&mut self, event_sender: &mut EventSender, key_event: KeyEvent) -> color_eyre::Result<()>;
+    fn handle_key(
+        &mut self,
+        event_sender: &mut EventSender,
+        key_event: KeyEvent,
+    ) -> color_eyre::Result<()>;
 }
 
 pub struct State {
-    local_peer_id: libp2p::PeerId,
+    active_tab: ActiveTab,
     nav_bar: nav::NavBar,
-    section: NavSection,
+    home: home::Home,
+    direct_messages: direct_messages::DirectMessages,
+    channels: channels::Channels,
+    settings: settings::Settings,
+    help: help::Help,
+    status: String,
 }
 
 impl State {
     pub fn new(chat_app: &streuen_chat::ChatApp) -> Self {
+        let user_id = chat_app.user_id();
+        let display_name = chat_app.current_user().name().to_string();
+        let device_peer_id = chat_app.device_peer_id();
+        let linked_devices = chat_app.identity_chain().active_devices().len();
+        let connected_peers = chat_app.connected_peer_count();
+        let contacts = chat_app.contacts();
+        let channels_list = chat_app.channels();
+
+        let mut nav_bar = nav::NavBar::default();
+        nav_bar.update_counts(contacts.len(), channels_list.len(), connected_peers);
+
+        let home = home::Home::new(
+            display_name.clone(),
+            user_id.clone(),
+            device_peer_id,
+            linked_devices,
+            connected_peers,
+            contacts.len(),
+            channels_list.len(),
+        );
+
+        let mut direct_messages = direct_messages::DirectMessages::new(user_id.clone());
+        direct_messages.refresh(chat_app);
+
+        let mut channels = channels::Channels::new(user_id.clone());
+        channels.refresh(chat_app);
+
+        let settings = settings::Settings::new(
+            display_name,
+            user_id,
+            device_peer_id,
+            linked_devices,
+            connected_peers,
+            chat_app.listen_addrs(),
+        );
+
         Self {
-            local_peer_id: chat_app.current_user().peer_id(),
-            nav_bar: Default::default(),
-            section: Default::default(),
+            active_tab: ActiveTab::Home,
+            nav_bar,
+            home,
+            direct_messages,
+            channels,
+            settings,
+            help: help::Help,
+            status: "Ready — press [2] for Direct Messages, [3] for Channels, [5] for Help"
+                .to_string(),
+        }
+    }
+
+    pub fn active_tab(&self) -> ActiveTab {
+        self.active_tab
+    }
+
+    pub fn select_tab(&mut self, tab: ActiveTab) {
+        self.active_tab = tab;
+        self.nav_bar.navigate(tab.index());
+    }
+
+    pub fn set_status(&mut self, status: String) {
+        self.status = status;
+    }
+
+    pub fn select_dm_contact(&mut self, user_id: &UserId) {
+        self.direct_messages.select_contact_by_user_id(user_id);
+    }
+
+    pub fn select_channel(&mut self, id: &ConversationId) {
+        self.channels.select_channel_by_id(id);
+    }
+
+    pub fn is_capturing_text(&self) -> bool {
+        match self.active_tab {
+            ActiveTab::DirectMessages => self.direct_messages.is_capturing_text(),
+            ActiveTab::Channels => self.channels.is_capturing_text(),
+            ActiveTab::Settings => self.settings.is_capturing_text(),
+            ActiveTab::Home | ActiveTab::Help => false,
+        }
+    }
+
+    pub fn sync_from_app(&mut self, chat_app: &streuen_chat::ChatApp, events: &[ToApp]) {
+        let user_id = chat_app.user_id();
+        let display_name = chat_app.current_user().name().to_string();
+        let linked_devices = chat_app.identity_chain().active_devices().len();
+        let connected_peers = chat_app.connected_peer_count();
+        let contacts_len = chat_app.contacts().len();
+        let channels_len = chat_app.channels().len();
+
+        for ev in events {
+            match ev {
+                ToApp::PeerConnected(pid) => {
+                    self.status = format!("Connected to peer {pid}");
+                }
+                ToApp::PeerDisconnected(pid) => {
+                    self.status = format!("Disconnected from peer {pid}");
+                }
+                ToApp::IdentitySynced {
+                    user_id,
+                    device_count,
+                } => {
+                    self.status = format!(
+                        "Synced identity {} ({device_count} device(s))",
+                        user_id.short()
+                    );
+                }
+                ToApp::DevicePaired {
+                    user_id,
+                    device_peer_id,
+                } => {
+                    self.status = format!(
+                        "Paired device {device_peer_id} under {}",
+                        user_id.short()
+                    );
+                }
+                ToApp::ChannelInvited {
+                    channel_name,
+                    inviter_user_id,
+                    ..
+                } => {
+                    self.status = format!(
+                        "Joined #{channel_name} (invited by {})",
+                        inviter_user_id.short()
+                    );
+                }
+                ToApp::MessageReceived {
+                    conversation_id, ..
+                } => {
+                    self.status = format!("New message in {conversation_id}");
+                }
+                ToApp::HistorySynced {
+                    conversation_id,
+                    added_blocks,
+                } => {
+                    self.status = format!("Synced {added_blocks} block(s) in {conversation_id}");
+                }
+                ToApp::Error(err) => {
+                    self.status = format!("Error: {err}");
+                }
+                _ => {}
+            }
+        }
+
+        self.nav_bar
+            .update_counts(contacts_len, channels_len, connected_peers);
+        self.home.update(
+            display_name.clone(),
+            user_id.clone(),
+            linked_devices,
+            connected_peers,
+            contacts_len,
+            channels_len,
+        );
+        self.direct_messages.refresh(chat_app);
+        self.channels.refresh(chat_app);
+        self.settings.update_info(
+            display_name,
+            user_id,
+            linked_devices,
+            connected_peers,
+            chat_app.listen_addrs(),
+        );
+    }
+
+    fn mode_and_hints(&self) -> (&'static str, &'static str) {
+        match self.active_tab {
+            ActiveTab::Home => ("NORMAL", "1-5: Tabs   c: Copy Contact Ticket   q: Quit"),
+            ActiveTab::DirectMessages => (
+                self.direct_messages.mode_label(),
+                self.direct_messages.hint_bar(),
+            ),
+            ActiveTab::Channels => (self.channels.mode_label(), self.channels.hint_bar()),
+            ActiveTab::Settings => (self.settings.mode_label(), self.settings.hint_bar()),
+            ActiveTab::Help => ("NORMAL", "1-5: Switch Tabs   Shift+Left/Right: Cycle   q: Quit"),
         }
     }
 }
 
 impl Widget for &State {
     fn render(self, area: Rect, buf: &mut Buffer) {
-        // Split the terminal vertically: top bar and main area
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(3), // Navigation bar height
-                Constraint::Min(0),    // Main area
+                Constraint::Length(3),
+                Constraint::Min(5),
+                Constraint::Length(2),
             ])
-            .split(area.clone());
+            .split(area);
 
         self.nav_bar.render(chunks[0], buf);
 
-        self.section.render(chunks[1], buf);
+        match self.active_tab {
+            ActiveTab::Home => self.home.render(chunks[1], buf),
+            ActiveTab::DirectMessages => self.direct_messages.render(chunks[1], buf),
+            ActiveTab::Channels => self.channels.render(chunks[1], buf),
+            ActiveTab::Settings => self.settings.render(chunks[1], buf),
+            ActiveTab::Help => self.help.render(chunks[1], buf),
+        }
+
+        // Bottom 2-line status & keybind footer
+        let (mode, hints) = self.mode_and_hints();
+        let mode_style = match mode {
+            "TYPING" => Style::default()
+                .fg(Color::Black)
+                .bg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+            "MODAL" => Style::default()
+                .fg(Color::Black)
+                .bg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+            _ => Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        };
+
+        let footer_lines = vec![
+            Line::from(vec![
+                Span::styled(format!(" {mode} "), mode_style),
+                Span::raw(" "),
+                Span::styled(self.status.clone(), Style::default().fg(Color::White)),
+            ]),
+            Line::from(Span::styled(
+                format!(" {hints}"),
+                Style::default().fg(Color::DarkGray),
+            )),
+        ];
+        Paragraph::new(footer_lines).render(chunks[2], buf);
     }
 }
 
 impl Handler for State {
-    fn handle(&mut self, event_sender: &mut EventSender, event: crate::event::Event) -> color_eyre::Result<()> {
-        self.section.handle(event_sender, event.clone())?;
+    fn handle(
+        &mut self,
+        event_sender: &mut EventSender,
+        event: crate::event::Event,
+    ) -> color_eyre::Result<()> {
         match event {
-            crate::event::Event::App(_) => Ok(()),
-            crate::event::Event::Tick => Ok(()),
-            crate::event::Event::Crossterm(crossterm_event) => match crossterm_event {
-                CrosstermEvent::Key(key_event) => {
-                    self.handle_key(event_sender, key_event)
-                }
-                _ => Ok(()),
-            },
+            crate::event::Event::Crossterm(CrosstermEvent::Key(key_event)) => {
+                self.handle_key(event_sender, key_event)
+            }
+            _ => Ok(()),
         }
-
     }
 
-    fn handle_key(&mut self, event_sender: &mut EventSender, key_event: KeyEvent) -> color_eyre::Result<()> {
-        match key_event.code {
-            KeyCode::Char('c' | 'C') if key_event.modifiers == KeyModifiers::CONTROL => {
-                event_sender.send(AppEvent::Quit)
+    fn handle_key(
+        &mut self,
+        event_sender: &mut EventSender,
+        key_event: KeyEvent,
+    ) -> color_eyre::Result<()> {
+        // Ctrl+C always quits cleanly
+        if key_event.modifiers == KeyModifiers::CONTROL
+            && matches!(key_event.code, KeyCode::Char('c' | 'C'))
+        {
+            return event_sender.send(AppEvent::Quit);
+        }
+
+        // Global tab switching (Shift+Left/Right, F1..F5, Alt+1..5) works even while typing
+        // (unless a modal dialog is open)
+        let modal_open = matches!(
+            self.mode_and_hints().0,
+            "MODAL"
+        );
+        if !modal_open {
+            if key_event.modifiers == KeyModifiers::SHIFT {
+                match key_event.code {
+                    KeyCode::Right => {
+                        self.select_tab(ActiveTab::from_index(self.active_tab.index() + 1));
+                        return Ok(());
+                    }
+                    KeyCode::Left => {
+                        self.select_tab(ActiveTab::from_index(
+                            self.active_tab.index() + TAB_COUNT - 1,
+                        ));
+                        return Ok(());
+                    }
+                    _ => {}
+                }
             }
-            KeyCode::Right if key_event.modifiers == KeyModifiers::SHIFT => {
-                self.section = self.section.next(&self);
-                self.nav_bar.navigate(&self.section);
-                Ok(())
+            if key_event.modifiers == KeyModifiers::ALT {
+                if let KeyCode::Char(c @ '1'..='5') = key_event.code {
+                    let idx = (c as u8 - b'1') as usize;
+                    self.select_tab(ActiveTab::from_index(idx));
+                    return Ok(());
+                }
             }
-            KeyCode::Left if key_event.modifiers == KeyModifiers::SHIFT => {
-                self.section = self.section.prev(&self);
-                self.nav_bar.navigate(&self.section);
-                Ok(())
+            if let KeyCode::F(n @ 1..=5) = key_event.code {
+                self.select_tab(ActiveTab::from_index((n - 1) as usize));
+                return Ok(());
             }
-            _ => { Ok(()) },
+        }
+
+        // Quick 1-5 tab jumping when NOT typing in a composer or modal
+        if !self.is_capturing_text() && key_event.modifiers.is_empty() {
+            if let KeyCode::Char(c @ '1'..='5') = key_event.code {
+                let idx = (c as u8 - b'1') as usize;
+                self.select_tab(ActiveTab::from_index(idx));
+                return Ok(());
+            }
+        }
+
+        // Delegate to the active tab
+        match self.active_tab {
+            ActiveTab::Home => self.home.handle_key(event_sender, key_event),
+            ActiveTab::DirectMessages => self.direct_messages.handle_key(event_sender, key_event),
+            ActiveTab::Channels => self.channels.handle_key(event_sender, key_event),
+            ActiveTab::Settings => self.settings.handle_key(event_sender, key_event),
+            ActiveTab::Help => self.help.handle_key(event_sender, key_event),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::{Terminal, backend::TestBackend};
+    use streuen_chat::ChatApp;
+    use streuen_storage::{MemoryStorage, UserId};
+
+    use super::*;
+    use crate::event::{AppEvent, Event, EventSender};
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[tokio::test]
+    async fn tui_dm_channel_creation_and_invite_workflows() {
+        let mut chat_app =
+            ChatApp::with_storage("Cody".into(), "CLI".into(), Box::new(MemoryStorage::new()))
+                .unwrap();
+        let (general_id, _) = chat_app.create_channel("general".into()).unwrap();
+
+        let mut state = State::new(&chat_app);
+        let (mut tx, mut rx) = EventSender::new_test_channel();
+
+        // 1. Switch to Direct Messages tab with '2'.
+        state.handle_key(&mut tx, key(KeyCode::Char('2'))).unwrap();
+        assert_eq!(state.active_tab(), ActiveTab::DirectMessages);
+
+        // 2. Press 'a' to open Add DM Contact modal, type UserId + Tab + Nickname + Enter.
+        let friend_uid =
+            UserId::from_root_keypair(&libp2p::identity::Keypair::generate_ed25519());
+        state.handle_key(&mut tx, key(KeyCode::Char('a'))).unwrap();
+        assert!(state.is_capturing_text());
+        for c in friend_uid.as_str().chars() {
+            state.handle_key(&mut tx, key(KeyCode::Char(c))).unwrap();
+        }
+        state.handle_key(&mut tx, key(KeyCode::Tab)).unwrap();
+        for c in "Alice".chars() {
+            state.handle_key(&mut tx, key(KeyCode::Char(c))).unwrap();
+        }
+        state.handle_key(&mut tx, key(KeyCode::Enter)).unwrap();
+
+        let ev = rx.try_recv().unwrap();
+        match ev {
+            Event::App(AppEvent::AddDmContact { target, nickname }) => {
+                assert_eq!(target, friend_uid.as_str());
+                assert_eq!(nickname, "Alice");
+            }
+            other => panic!("expected AddDmContact, got {other:?}"),
+        }
+
+        // Apply contact to chat_app and refresh UI state.
+        chat_app
+            .add_manual_contact(friend_uid.clone(), "Alice".into(), vec![], None)
+            .unwrap();
+        state.sync_from_app(&chat_app, &[]);
+
+        // 3. Invite Alice from Direct Messages tab using 'i' -> Enter.
+        state.handle_key(&mut tx, key(KeyCode::Char('i'))).unwrap();
+        state.handle_key(&mut tx, key(KeyCode::Enter)).unwrap();
+        match rx.try_recv().unwrap() {
+            Event::App(AppEvent::InviteUserToChannel {
+                conversation_id,
+                channel_name,
+                invitee_user_id,
+                invitee_nickname,
+            }) => {
+                assert_eq!(conversation_id, general_id);
+                assert_eq!(channel_name, "general");
+                assert_eq!(invitee_user_id, friend_uid);
+                assert_eq!(invitee_nickname, "Alice");
+            }
+            other => panic!("expected InviteUserToChannel, got {other:?}"),
+        }
+
+        // 4. Switch to Channels tab with '3', press 'n' to create #rust.
+        state.handle_key(&mut tx, key(KeyCode::Char('3'))).unwrap();
+        assert_eq!(state.active_tab(), ActiveTab::Channels);
+        state.handle_key(&mut tx, key(KeyCode::Char('n'))).unwrap();
+        for c in "rust".chars() {
+            state.handle_key(&mut tx, key(KeyCode::Char(c))).unwrap();
+        }
+        state.handle_key(&mut tx, key(KeyCode::Enter)).unwrap();
+        match rx.try_recv().unwrap() {
+            Event::App(AppEvent::CreateChannel(name)) => assert_eq!(name, "rust"),
+            other => panic!("expected CreateChannel, got {other:?}"),
+        }
+
+        let (rust_id, _) = chat_app.create_channel("rust".into()).unwrap();
+        state.sync_from_app(&chat_app, &[]);
+        state.select_channel(&rust_id);
+
+        // 5. Invite DM user (Alice) from Channels tab using 'i' -> Enter.
+        state.handle_key(&mut tx, key(KeyCode::Char('i'))).unwrap();
+        state.handle_key(&mut tx, key(KeyCode::Enter)).unwrap();
+        match rx.try_recv().unwrap() {
+            Event::App(AppEvent::InviteUserToChannel {
+                conversation_id,
+                channel_name,
+                invitee_user_id,
+                invitee_nickname,
+            }) => {
+                assert_eq!(conversation_id, rust_id);
+                assert_eq!(channel_name, "rust");
+                assert_eq!(invitee_user_id, friend_uid);
+                assert_eq!(invitee_nickname, "Alice");
+            }
+            other => panic!("expected InviteUserToChannel, got {other:?}"),
+        }
+
+        // 6. Enter Typing mode in Channels ('Enter'), type a message containing '1' and 'n'
+        //    (verifying shortcuts don't hijack typing!), then press Enter to send.
+        state.handle_key(&mut tx, key(KeyCode::Enter)).unwrap();
+        assert!(state.is_capturing_text());
+        for c in "1 new channel msg".chars() {
+            state.handle_key(&mut tx, key(KeyCode::Char(c))).unwrap();
+        }
+        state.handle_key(&mut tx, key(KeyCode::Enter)).unwrap();
+        match rx.try_recv().unwrap() {
+            Event::App(AppEvent::SendMessage {
+                conversation_id,
+                text,
+                recipient_user,
+            }) => {
+                assert_eq!(conversation_id, rust_id);
+                assert_eq!(text, "1 new channel msg");
+                assert!(recipient_user.is_none());
+            }
+            other => panic!("expected SendMessage, got {other:?}"),
+        }
+        // Exit typing mode with Esc.
+        state.handle_key(&mut tx, key(KeyCode::Esc)).unwrap();
+        assert!(!state.is_capturing_text());
+
+        // 7. Render every tab onto a TestBackend (wide and narrow) to verify zero render panics.
+        for (w, h) in [(120, 35), (80, 24)] {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            for tab in [
+                ActiveTab::Home,
+                ActiveTab::DirectMessages,
+                ActiveTab::Channels,
+                ActiveTab::Settings,
+                ActiveTab::Help,
+            ] {
+                state.select_tab(tab);
+                terminal
+                    .draw(|f| f.render_widget(&state, f.area()))
+                    .unwrap();
+            }
         }
     }
 }
