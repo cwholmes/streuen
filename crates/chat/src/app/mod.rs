@@ -22,7 +22,9 @@ use crate::discovery::{ContactTicket, PairingTicket};
 use crate::libp2p::behaviour::InnerChatBehavior;
 pub use crate::libp2p::behaviour::ToChat;
 use crate::libp2p::{ActivePairing, SharedSwarmState};
-use crate::media::{AudioMixer, DeviceInventory, enumerate_media_devices};
+use crate::media::{
+    AudioMixer, DeviceInventory, encode_video_frame_jpeg, enumerate_media_devices,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::media::{
     NativeCallMediaHandle, NativeCameraTestHandle, NativeMicTestHandle, OutboundMediaEvent,
@@ -323,8 +325,12 @@ impl ChatApp {
             if self.mic_test.is_some() {
                 self.mic_test = Some(NativeMicTestHandle::start(saved.clone()));
             }
-            if self.camera_test.is_some() {
-                self.camera_test = Some(NativeCameraTestHandle::start(saved.clone()));
+            if let Some(ref cam) = self.camera_test {
+                if prev.video_device != saved.video_device {
+                    self.camera_test = Some(NativeCameraTestHandle::start(saved.clone()));
+                } else {
+                    cam.update_settings(saved.clone());
+                }
             }
             if let Some(ref handle) = self.media_handle {
                 if !device_changed {
@@ -785,13 +791,27 @@ impl ChatApp {
             }
         };
         if let Some(conversation_id) = active_cid {
+            let bitrate = self.media_settings().video_bitrate_kbps;
+            let (media_kind, payload) = match encode_video_frame_jpeg(&frame, bitrate) {
+                Some(jpeg) => (
+                    EncryptedMediaKind::VideoJpeg {
+                        width: frame.width,
+                        height: frame.height,
+                    },
+                    jpeg,
+                ),
+                None => (
+                    EncryptedMediaKind::VideoRgb {
+                        width: frame.width,
+                        height: frame.height,
+                    },
+                    frame.rgb,
+                ),
+            };
             self.chat_dispatch(ToChat::SendMediaPacket {
                 conversation_id: conversation_id.clone(),
-                media_kind: EncryptedMediaKind::VideoRgb {
-                    width: frame.width,
-                    height: frame.height,
-                },
-                payload: frame.rgb,
+                media_kind,
+                payload,
             });
             let _ = self.app_tx.unbounded_send(ToApp::CallMediaUpdated {
                 conversation_id,
@@ -822,6 +842,7 @@ impl ChatApp {
             };
 
             let calls_cb = self.calls.clone();
+            let store_cb = self.store.clone();
             let behavior_cb = self.chat_behavior.clone();
             let app_tx_cb = self.app_tx.clone();
             let cid = conversation_id.clone();
@@ -905,7 +926,14 @@ impl ChatApp {
                     OutboundMediaEvent::VideoFrame(frame) => {
                         let width = frame.width;
                         let height = frame.height;
-                        let rgb = frame.rgb.clone();
+                        let bitrate = store_cb.lock().unwrap().media_settings().video_bitrate_kbps;
+                        let (media_kind, payload) = match encode_video_frame_jpeg(&frame, bitrate) {
+                            Some(jpeg) => (EncryptedMediaKind::VideoJpeg { width, height }, jpeg),
+                            None => (
+                                EncryptedMediaKind::VideoRgb { width, height },
+                                frame.rgb.clone(),
+                            ),
+                        };
                         {
                             let mut calls = calls_cb.lock().unwrap();
                             if let Some(s) = calls.active_session.as_mut() {
@@ -916,8 +944,8 @@ impl ChatApp {
                         }
                         behavior_cb.send(ToChat::SendMediaPacket {
                             conversation_id: cid.clone(),
-                            media_kind: EncryptedMediaKind::VideoRgb { width, height },
-                            payload: rgb,
+                            media_kind,
+                            payload,
                         });
                         let _ = app_tx_cb.unbounded_send(ToApp::CallMediaUpdated {
                             conversation_id: cid.clone(),

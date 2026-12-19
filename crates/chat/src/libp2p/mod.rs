@@ -27,7 +27,7 @@ use crate::discovery::{
 };
 use crate::libp2p::behaviour::{ChatBehaviourEvent, ChatToSwarm};
 use crate::libp2p::protocol::{SyncRequest, SyncResponse};
-use crate::media::{AudioMixer, decode_mulaw_f32};
+use crate::media::{AudioMixer, decode_mulaw_f32, decode_video_frame_jpeg};
 
 pub const SYNC_PROTOCOL: StreamProtocol = StreamProtocol::new("/streuen/sync/0.1.0");
 
@@ -845,7 +845,8 @@ async fn run_swarm_loop(mut swarm: Swarm<behaviour::ChatBehaviour>, shared: Shar
                                                 }
                                                 session.audio_seq
                                             }
-                                            EncryptedMediaKind::VideoRgb { .. } => {
+                                            EncryptedMediaKind::VideoRgb { .. }
+                                            | EncryptedMediaKind::VideoJpeg { .. } => {
                                                 session.video_seq =
                                                     session.video_seq.wrapping_add(1);
                                                 if !targets.is_empty() {
@@ -1853,13 +1854,22 @@ fn handle_sync_request(
                                 },
                             );
                         }
-                        EncryptedMediaKind::VideoRgb { width, height } => {
-                            let frame = VideoFrame {
-                                width,
-                                height,
-                                rgb: plaintext,
+                        EncryptedMediaKind::VideoRgb { width, height }
+                        | EncryptedMediaKind::VideoJpeg { width, height } => {
+                            let frame_opt = match media_kind {
+                                EncryptedMediaKind::VideoJpeg { .. } => {
+                                    decode_video_frame_jpeg(&plaintext)
+                                }
+                                _ => {
+                                    let f = VideoFrame {
+                                        width,
+                                        height,
+                                        rgb: plaintext,
+                                    };
+                                    f.is_valid().then_some(f)
+                                }
                             };
-                            if frame.is_valid() {
+                            if let Some(frame) = frame_opt {
                                 {
                                     let mut calls = shared.calls.lock().unwrap();
                                     if let Some(session) = &mut calls.active_session {

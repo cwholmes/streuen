@@ -30,6 +30,8 @@ pub enum EncryptedMediaKind {
     AudioMulaw { sample_rate_hz: u32 },
     /// Compact RGB24 video frame (`width * height * 3` bytes) for low-latency P2P preview.
     VideoRgb { width: u16, height: u16 },
+    /// JPEG-compressed RGB video frame for crisp, bandwidth-efficient P2P video calls.
+    VideoJpeg { width: u16, height: u16 },
 }
 
 /// Wire-serializable snapshot of an active call participant.
@@ -301,6 +303,9 @@ pub fn media_packet_aad(
     let kind_tag = match media_kind {
         EncryptedMediaKind::AudioMulaw { sample_rate_hz } => format!("audio:{sample_rate_hz}"),
         EncryptedMediaKind::VideoRgb { width, height } => format!("video:{width}x{height}"),
+        EncryptedMediaKind::VideoJpeg { width, height } => {
+            format!("video-jpeg:{width}x{height}")
+        }
     };
     format!(
         "streuen-media-v1|{}|{}|{}|{}",

@@ -486,6 +486,50 @@ pub fn generate_test_pattern_frame(
     frame
 }
 
+/// Map a configured video bitrate target (`150..=2000` kbps) to a JPEG encoder quality (`55..=88`).
+pub fn jpeg_quality_for_bitrate(bitrate_kbps: u32) -> u8 {
+    match bitrate_kbps {
+        0..=200 => 55,
+        201..=400 => 65,
+        401..=750 => 75,
+        751..=1500 => 82,
+        _ => 88,
+    }
+}
+
+/// Compress an RGB24 `VideoFrame` into JPEG bytes for low-bandwidth E2EE P2P calls.
+pub fn encode_video_frame_jpeg(frame: &VideoFrame, bitrate_kbps: u32) -> Option<Vec<u8>> {
+    if !frame.is_valid() {
+        return None;
+    }
+    let quality = jpeg_quality_for_bitrate(bitrate_kbps);
+    let mut out = Vec::with_capacity((frame.width as usize * frame.height as usize) / 4);
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
+    encoder
+        .encode(
+            &frame.rgb,
+            frame.width as u32,
+            frame.height as u32,
+            image::ExtendedColorType::Rgb8,
+        )
+        .ok()?;
+    Some(out)
+}
+
+/// Decode JPEG bytes back into an RGB24 `VideoFrame`.
+pub fn decode_video_frame_jpeg(bytes: &[u8]) -> Option<VideoFrame> {
+    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg).ok()?;
+    let rgb_img = img.to_rgb8();
+    let width = u16::try_from(rgb_img.width()).ok()?;
+    let height = u16::try_from(rgb_img.height()).ok()?;
+    let frame = VideoFrame {
+        width,
+        height,
+        rgb: rgb_img.into_raw(),
+    };
+    frame.is_valid().then_some(frame)
+}
+
 // ============================================================================
 // Device Enumeration (Native cpal + OS Camera Discovery, WASM default)
 // ============================================================================
@@ -1808,6 +1852,7 @@ mod native_impl {
     /// Standalone live camera preview test handle for the Settings panel.
     pub struct NativeCameraTestHandle {
         stop_flag: Arc<AtomicBool>,
+        settings: Arc<Mutex<MediaSettings>>,
         latest_frame: Arc<Mutex<Option<VideoFrame>>>,
         status: String,
     }
@@ -1846,7 +1891,8 @@ mod native_impl {
 
             let stop_v = stop_flag.clone();
             let frame_v = latest_frame.clone();
-            let settings_v = Arc::new(Mutex::new(settings));
+            let settings_shared = Arc::new(Mutex::new(settings));
+            let settings_v = settings_shared.clone();
             let enabled_v = Arc::new(AtomicBool::new(true));
             let level_v = Arc::new(AtomicU8::new(0));
             let outbound = Arc::new(move |ev: OutboundMediaEvent| {
@@ -1881,9 +1927,14 @@ mod native_impl {
 
             Self {
                 stop_flag,
+                settings: settings_shared,
                 latest_frame,
                 status,
             }
+        }
+
+        pub fn update_settings(&self, settings: MediaSettings) {
+            *self.settings.lock().unwrap() = settings;
         }
 
         pub fn latest_frame(&self) -> Option<VideoFrame> {

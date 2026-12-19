@@ -1,0 +1,46 @@
+[package]
+name = "streuen-chat-gui"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+
+[dependencies]
+color-eyre = { workspace = true }
+directories = { workspace = true }
+gpui = { workspace = true, features = ["runtime_shaders"] }
+image = { version = "0.25", default-features = false }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+smallvec = "1"
+streuen-chat = { workspace = true }
+streuen-storage = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+tracing = { workspace = true }
+tracing-error = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+
+[dependencies.libp2p]
+workspace = true
+features = [
+    "ed25519",
+    "ecdsa",
+    "secp256k1",
+    "rsa",
+    "identify",
+    "ping",
+    "macros",
+    "kad",
+    "request-response",
+    "cbor",
+    "dcutr",
+    "gossipsub",
+    "relay",
+    "rendezvous",
+    "noise",
+    "yamux",
+    "tls",
+    "tokio",
+    "tcp",
+    "quic",
+    "dns",
+]

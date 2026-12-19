@@ -544,12 +544,24 @@ mod tests {
         mixer.mix_into_interleaved(&mut deaf_out, 1, 100, true);
         assert!(deaf_out.iter().all(|&s| s == 0.0));
 
-        // 4. Test pattern RGB24 frame & mirror check.
-        let mut frame = generate_test_pattern_frame(32, 24, 5, 60, false);
+        // 4. Test pattern RGB24 frame, mirror check & JPEG roundtrip compression.
+        let mut frame = generate_test_pattern_frame(320, 240, 5, 60, false);
         assert!(frame.is_valid());
         let top_left = frame.pixel(0, 0);
         mirror_video_frame(&mut frame);
-        assert_eq!(frame.pixel(31, 0), top_left);
+        assert_eq!(frame.pixel(319, 0), top_left);
+
+        let jpeg = crate::media::encode_video_frame_jpeg(&frame, 1000).unwrap();
+        assert!(
+            jpeg.len() < frame.rgb.len() / 5,
+            "JPEG frame ({} bytes) should be much smaller than raw RGB24 ({} bytes)",
+            jpeg.len(),
+            frame.rgb.len()
+        );
+        let decoded_frame = crate::media::decode_video_frame_jpeg(&jpeg).unwrap();
+        assert_eq!(decoded_frame.width, 320);
+        assert_eq!(decoded_frame.height, 240);
+        assert!(decoded_frame.is_valid());
     }
 
     #[cfg(not(target_arch = "wasm32"))]

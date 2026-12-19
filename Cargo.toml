@@ -22,6 +22,7 @@ futures = "0.3.34"
 futures-channel = "0.3.34"
 futures-timer = "=3.0.3" # 3.0.4 requires gloo-timers 0.4 / js-sys >=0.3.91, conflicting with libp2p 0.57's wasm-bindgen-futures =0.4.58 pin
 getrandom = "0.4"
+gpui = "0.2.2"
 hex = "0.4.3"
 hkdf = "0.13.0"
 js-sys = "0.3.85"

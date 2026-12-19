@@ -21,6 +21,7 @@ Streuen is organized as a Cargo workspace (Rust `1.100.1`, Edition `2024`):
 | :--- | :--- | :--- | :--- |
 | [`crates/chat`](./crates/chat/) | `streuen-chat` | Core chat engine, discovery tickets, multi-device pairing, Merkle DAG sync, and cross-platform libp2p swarm (`native` + `wasm32`) | Active |
 | [`crates/chat-cli`](./crates/chat-cli/) | `streuen-chat-cli` | Terminal UI (TUI) chat client built with [Ratatui](https://ratatui.rs/), Tokio, and persistent `FileStorage` | Active |
+| [`crates/chat-gui`](./crates/chat-gui/) | `streuen-chat-gui` | Native desktop UI chat client built with [GPUI](https://www.gpui.rs/), Tokio, customizable Light/Dark themes, and persistent `FileStorage` | Active |
 | [`crates/chat-web`](./crates/chat-web/) | `streuen-chat-web` | Browser UI built with [Yew](https://yew.rs/) (Rust/WASM), designed for IPFS deployment | Active |
 | [`crates/storage`](./crates/storage/) | `streuen-storage` | Two-tier Identity Chain, signed Merkle DAG message logs, CRDT Account State, Blind Mailboxes, and pluggable persistence | Active |
 
@@ -36,6 +37,7 @@ Streuen is organized as a Cargo workspace (Rust `1.100.1`, Edition `2024`):
 Crate-specific documentation:
 - [`crates/chat/README.md`](./crates/chat/README.md)
 - [`crates/chat-cli/README.md`](./crates/chat-cli/README.md)
+- [`crates/chat-gui/README.md`](./crates/chat-gui/README.md)
 - [`crates/chat-web/README.md`](./crates/chat-web/README.md)
 - [`crates/storage/README.md`](./crates/storage/README.md)
 
@@ -47,6 +49,14 @@ Crate-specific documentation:
 - For the web client only:
   - WASM target: `rustup target add wasm32-unknown-unknown`
   - [Trunk](https://trunkrs.dev/#install) (`asdf reshim rust` after installing if using `asdf`)
+
+### Run the Native Desktop Client (`chat-gui`)
+
+```sh
+cargo run --bin streuen-chat-gui
+```
+
+Shares local identity and encrypted storage with `chat-cli` (configurable via `STREUEN_CHAT_DATA` and `STREUEN_PASSPHRASE`), and includes Light/Dark mode and customizable accent/surface color themes. See [`crates/chat-gui/README.md`](./crates/chat-gui/README.md) for details.
 
 ### Run the Terminal Client (`chat-cli`)
 

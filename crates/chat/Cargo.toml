@@ -10,6 +10,7 @@ futures = { workspace = true }
 futures-channel = { workspace = true }
 getrandom = { workspace = true }
 hex = { workspace = true }
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

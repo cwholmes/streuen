@@ -102,14 +102,10 @@ impl VideoResolution {
         }
     }
 
-    /// Compact preview grid dimensions used for low-latency P2P RGB video frames.
+    /// Capture / preview dimensions (`(width, height)` as `u16`) matching the selected preset.
     pub fn preview_dimensions(self) -> (u16, u16) {
-        match self {
-            Self::Low160x120 => (24, 18),
-            Self::Sd320x240 => (32, 24),
-            Self::Hd640x360 => (48, 28),
-            Self::FullHd1280x720 => (64, 36),
-        }
+        let (w, h) = self.dimensions();
+        (w as u16, h as u16)
     }
 
     pub fn label(self) -> &'static str {
@@ -214,10 +210,10 @@ impl Default for MediaSettings {
             voice_activity_detection: true,
             vad_threshold_db: -45,
             sample_rate_hz: 16_000,
-            video_resolution: VideoResolution::Sd320x240,
-            video_fps: 10,
+            video_resolution: VideoResolution::Hd640x360,
+            video_fps: 15,
             video_mirror: true,
-            video_bitrate_kbps: 500,
+            video_bitrate_kbps: 1000,
         }
     }
 }

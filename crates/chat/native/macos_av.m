@@ -204,33 +204,71 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         uint16_t dstH = _targetHeight;
         uint8_t *dst = _frameBuf;
         if (dst && dstW > 0 && dstH > 0) {
-            // Simple 2x2 area-sampled BGRA -> RGB24 downscale for crisp terminal & canvas video.
+            // Aspect-ratio-preserving center crop + bilinear interpolation (BGRA -> RGB24)
+            // so camera frames stay sharp and undistorted at any target resolution.
+            double srcAspect = (double)srcW / (double)srcH;
+            double dstAspect = (double)dstW / (double)dstH;
+            double cropX = 0.0;
+            double cropY = 0.0;
+            double cropW = (double)srcW;
+            double cropH = (double)srcH;
+
+            if (srcAspect > dstAspect) {
+                cropW = (double)srcH * dstAspect;
+                cropX = ((double)srcW - cropW) * 0.5;
+            } else if (srcAspect < dstAspect) {
+                cropH = (double)srcW / dstAspect;
+                cropY = ((double)srcH - cropH) * 0.5;
+            }
+
+            double scaleX = cropW / (double)dstW;
+            double scaleY = cropH / (double)dstH;
+            size_t maxSrcX = srcW - 1;
+            size_t maxSrcY = srcH - 1;
+
             for (size_t dy = 0; dy < dstH; dy++) {
-                size_t sy0 = (dy * srcH) / dstH;
-                size_t sy1 = ((dy * srcH) + (srcH / 2)) / dstH;
-                if (sy1 >= srcH) sy1 = srcH - 1;
+                double fy = cropY + ((double)dy + 0.5) * scaleY - 0.5;
+                if (fy < 0.0) fy = 0.0;
+                size_t sy0 = (size_t)fy;
+                if (sy0 > maxSrcY) sy0 = maxSrcY;
+                size_t sy1 = (sy0 < maxSrcY) ? (sy0 + 1) : maxSrcY;
+                uint32_t wy = (uint32_t)((fy - (double)sy0) * 256.0);
+                if (wy > 256) wy = 256;
+                uint32_t iwy = 256 - wy;
+
                 const uint8_t *row0 = base + sy0 * bytesPerRow;
                 const uint8_t *row1 = base + sy1 * bytesPerRow;
+                uint8_t *dstRow = dst + (dy * dstW) * 3;
 
                 for (size_t dx = 0; dx < dstW; dx++) {
-                    size_t sx0 = (dx * srcW) / dstW;
-                    size_t sx1 = ((dx * srcW) + (srcW / 2)) / dstW;
-                    if (sx1 >= srcW) sx1 = srcW - 1;
+                    double fx = cropX + ((double)dx + 0.5) * scaleX - 0.5;
+                    if (fx < 0.0) fx = 0.0;
+                    size_t sx0 = (size_t)fx;
+                    if (sx0 > maxSrcX) sx0 = maxSrcX;
+                    size_t sx1 = (sx0 < maxSrcX) ? (sx0 + 1) : maxSrcX;
+                    uint32_t wx = (uint32_t)((fx - (double)sx0) * 256.0);
+                    if (wx > 256) wx = 256;
+                    uint32_t iwx = 256 - wx;
 
                     const uint8_t *p00 = row0 + sx0 * 4;
                     const uint8_t *p01 = row0 + sx1 * 4;
                     const uint8_t *p10 = row1 + sx0 * 4;
                     const uint8_t *p11 = row1 + sx1 * 4;
 
-                    // BGRA pixel order -> RGB24
-                    uint32_t b = p00[0] + p01[0] + p10[0] + p11[0];
-                    uint32_t g = p00[1] + p01[1] + p10[1] + p11[1];
-                    uint32_t r = p00[2] + p01[2] + p10[2] + p11[2];
+                    uint32_t w00 = iwx * iwy;
+                    uint32_t w01 = wx * iwy;
+                    uint32_t w10 = iwx * wy;
+                    uint32_t w11 = wx * wy;
 
-                    size_t idx = (dy * dstW + dx) * 3;
-                    dst[idx]     = (uint8_t)(r >> 2);
-                    dst[idx + 1] = (uint8_t)(g >> 2);
-                    dst[idx + 2] = (uint8_t)(b >> 2);
+                    // BGRA pixel order -> RGB24
+                    uint32_t b = (p00[0] * w00 + p01[0] * w01 + p10[0] * w10 + p11[0] * w11) >> 16;
+                    uint32_t g = (p00[1] * w00 + p01[1] * w01 + p10[1] * w10 + p11[1] * w11) >> 16;
+                    uint32_t r = (p00[2] * w00 + p01[2] * w01 + p10[2] * w10 + p11[2] * w11) >> 16;
+
+                    size_t idx = dx * 3;
+                    dstRow[idx]     = (uint8_t)r;
+                    dstRow[idx + 1] = (uint8_t)g;
+                    dstRow[idx + 2] = (uint8_t)b;
                 }
             }
             _frameSeq += 1;
@@ -303,10 +341,12 @@ StreuenCameraSession *streuen_macos_camera_start(
         }
 
         AVCaptureSession *session = [[AVCaptureSession alloc] init];
-        if ([session canSetSessionPreset:AVCaptureSessionPreset352x288]) {
-            session.sessionPreset = AVCaptureSessionPreset352x288;
+        if ([session canSetSessionPreset:AVCaptureSessionPreset1280x720]) {
+            session.sessionPreset = AVCaptureSessionPreset1280x720;
         } else if ([session canSetSessionPreset:AVCaptureSessionPreset640x480]) {
             session.sessionPreset = AVCaptureSessionPreset640x480;
+        } else if ([session canSetSessionPreset:AVCaptureSessionPreset352x288]) {
+            session.sessionPreset = AVCaptureSessionPreset352x288;
         }
 
         if (![session canAddInput:input]) {
