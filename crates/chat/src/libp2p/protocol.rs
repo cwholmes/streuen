@@ -1,10 +1,12 @@
 use libp2p::PeerId;
 use serde::{Deserialize, Serialize};
 use streuen_storage::{
-    AccountStateEntry, AccountStateLog, ContentHash, ConversationId, ConversationLog,
+    AccountStateEntry, AccountStateLog, ChannelKind, ContentHash, ConversationId, ConversationLog,
     HybridKemPublicKey, IdentityChain, MailboxEnvelope, MessageBlock, PqSigningPublicKey, UserId,
     WrappedConversationKey,
 };
+
+use crate::call::{CallParticipantWire, CallSignalAction, EncryptedMediaKind};
 
 /// Wire-level CBOR request protocol (`/streuen/sync/0.1.0`) supporting hybrid post-quantum
 /// identity exchange, E2EE Merkle DAG replication, multi-device pairing/self-sync,
@@ -78,15 +80,34 @@ pub enum SyncRequest {
         new_device_kem_key: Option<HybridKemPublicKey>,
         device_name: String,
     },
-    /// Invite a contact to a channel, delivering the channel's Hybrid PQ wrapped keys and verified history.
+    /// Invite a contact to a channel (Text, Voice, or Video), delivering the channel's Hybrid PQ wrapped keys and verified history.
     ChannelInvite {
         conversation_id: ConversationId,
         channel_name: String,
+        #[serde(default)]
+        channel_kind: Option<ChannelKind>,
         inviter_chain: IdentityChain,
         #[serde(default)]
         wrapped_keys: Vec<WrappedConversationKey>,
         blocks: Vec<MessageBlock>,
         author_chains: Vec<IdentityChain>,
+    },
+    /// Real-time call signaling (join, leave, mute/deafen/video/speaking state, roster query).
+    CallSignal {
+        conversation_id: ConversationId,
+        action: CallSignalAction,
+    },
+    /// Real-time end-to-end encrypted audio/video media packet (AES-256-GCM + HKDF-SHA512 + AAD
+    /// using the channel's post-quantum `ConversationKey`).
+    EncryptedMediaPacket {
+        conversation_id: ConversationId,
+        media_kind: EncryptedMediaKind,
+        sequence: u64,
+        epoch: u64,
+        key_id: ContentHash,
+        nonce: [u8; 12],
+        salt: [u8; 16],
+        ciphertext: Vec<u8>,
     },
     /// Deposit an end-to-end encrypted envelope at a Blind Mailbox node for an offline recipient.
     StoreMailboxEnvelope {
@@ -158,6 +179,11 @@ pub enum SyncResponse {
         conversation_id: ConversationId,
         accepted: bool,
     },
+    CallAck {
+        conversation_id: ConversationId,
+        active_participants: Vec<CallParticipantWire>,
+    },
+    MediaAck,
     MailboxStored,
     MailboxEnvelopes {
         envelopes: Vec<MailboxEnvelope>,

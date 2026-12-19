@@ -51,12 +51,20 @@ pub fn render_message_pane(
         let author_name = resolve_name(&block.author_user_id, local_user_id, nicknames);
 
         match &block.payload {
-            MessagePayload::Genesis { title, .. } => {
+            MessagePayload::Genesis {
+                title,
+                channel_kind,
+                ..
+            } => {
                 let label = title.as_deref().unwrap_or("conversation");
+                let icon = channel_kind
+                    .map(|k| k.icon())
+                    .or_else(|| block.conversation_id.channel_kind().map(|k| k.icon()))
+                    .unwrap_or("#");
                 lines.push(Line::from(vec![
                     hash_badge,
                     Span::styled(
-                        format!("★ {author_name} created #{label}"),
+                        format!("★ {author_name} created {icon}{label}"),
                         Style::default()
                             .fg(Color::Yellow)
                             .add_modifier(Modifier::ITALIC),
@@ -66,12 +74,17 @@ pub fn render_message_pane(
             MessagePayload::InviteMember {
                 user_id,
                 channel_name,
+                channel_kind,
             } => {
                 let invitee = resolve_name(user_id, local_user_id, nicknames);
+                let icon = channel_kind
+                    .map(|k| k.icon())
+                    .or_else(|| block.conversation_id.channel_kind().map(|k| k.icon()))
+                    .unwrap_or("#");
                 lines.push(Line::from(vec![
                     hash_badge,
                     Span::styled(
-                        format!("+ {author_name} invited {invitee} to #{channel_name}"),
+                        format!("+ {author_name} invited {invitee} to {icon}{channel_name}"),
                         Style::default()
                             .fg(Color::LightYellow)
                             .add_modifier(Modifier::ITALIC),

@@ -9,14 +9,25 @@ use std::sync::{Arc, Mutex};
 use futures_channel::mpsc::{self, UnboundedReceiver};
 use libp2p::{Multiaddr, PeerId};
 use streuen_storage::{
-    AccountStateView, ContactRecord, ConversationId, IdentityChain, LocalStore, MailboxEnvelope,
-    MailboxStore, MemoryStorage, MessageBlock, MessagePayload, StorageBackend, UserId, now_ms,
+    AccountStateView, ChannelInfo, ChannelKind, ContactRecord, ConversationId, IdentityChain,
+    LocalStore, MailboxEnvelope, MailboxStore, MediaSettings, MemoryStorage, MessageBlock,
+    MessagePayload, StorageBackend, UserId, now_ms,
 };
 
+use crate::call::{
+    ActiveCallSnapshot, CallParticipant, CallRegistry, CallSignalAction, EncryptedMediaKind,
+    LocalCallSession, VideoFrame,
+};
 use crate::discovery::{ContactTicket, PairingTicket};
 use crate::libp2p::behaviour::InnerChatBehavior;
 pub use crate::libp2p::behaviour::ToChat;
 use crate::libp2p::{ActivePairing, SharedSwarmState};
+use crate::media::{AudioMixer, DeviceInventory, enumerate_media_devices};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::media::{
+    NativeCallMediaHandle, NativeCameraTestHandle, NativeMicTestHandle, OutboundMediaEvent,
+    play_speaker_test_tone,
+};
 
 /// Default TTL for a generated device pairing ticket (5 minutes).
 pub const DEFAULT_PAIRING_TTL_MS: u64 = 5 * 60 * 1000;
@@ -28,9 +39,18 @@ pub struct ChatApp {
     listen_addrs: Arc<Mutex<Vec<Multiaddr>>>,
     connected_peers: Arc<Mutex<HashSet<PeerId>>>,
     active_pairing: Arc<Mutex<Option<ActivePairing>>>,
+    calls: Arc<Mutex<CallRegistry>>,
+    audio_mixer: Arc<Mutex<AudioMixer>>,
+    app_tx: mpsc::UnboundedSender<ToApp>,
     app_rx: UnboundedReceiver<ToApp>,
     app_callbacks: Vec<AppCallback>,
     chat_behavior: InnerChatBehavior,
+    #[cfg(not(target_arch = "wasm32"))]
+    media_handle: Option<NativeCallMediaHandle>,
+    #[cfg(not(target_arch = "wasm32"))]
+    mic_test: Option<NativeMicTestHandle>,
+    #[cfg(not(target_arch = "wasm32"))]
+    camera_test: Option<NativeCameraTestHandle>,
 }
 
 impl ChatApp {
@@ -53,6 +73,9 @@ impl ChatApp {
         let connected_peers = Arc::new(Mutex::new(HashSet::new()));
         let active_pairing = Arc::new(Mutex::new(None));
         let mailbox = Arc::new(Mutex::new(MailboxStore::new()));
+        let calls = Arc::new(Mutex::new(CallRegistry::new()));
+        let sample_rate = store.lock().unwrap().media_settings().sample_rate_hz;
+        let audio_mixer = Arc::new(Mutex::new(AudioMixer::new(sample_rate)));
         let (app_tx, app_rx) = mpsc::unbounded();
 
         let shared = SharedSwarmState {
@@ -61,7 +84,9 @@ impl ChatApp {
             connected_peers: connected_peers.clone(),
             active_pairing: active_pairing.clone(),
             mailbox,
-            app_tx,
+            calls: calls.clone(),
+            audio_mixer: audio_mixer.clone(),
+            app_tx: app_tx.clone(),
         };
 
         let chat_behavior = crate::libp2p::run_swarm(device_keypair, shared)?;
@@ -71,9 +96,18 @@ impl ChatApp {
             listen_addrs,
             connected_peers,
             active_pairing,
+            calls,
+            audio_mixer,
+            app_tx,
             app_rx,
             app_callbacks: Vec::new(),
             chat_behavior,
+            #[cfg(not(target_arch = "wasm32"))]
+            media_handle: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            mic_test: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            camera_test: None,
         })
     }
 
@@ -122,6 +156,14 @@ impl ChatApp {
             .channels
             .into_iter()
             .collect()
+    }
+
+    pub fn channels_with_info(&self) -> Vec<ChannelInfo> {
+        self.store.lock().unwrap().channels_with_kind()
+    }
+
+    pub fn channel_kind(&self, conversation_id: &ConversationId) -> ChannelKind {
+        self.store.lock().unwrap().channel_kind(conversation_id)
     }
 
     pub fn channel_participants(&self, conversation_id: &ConversationId) -> Vec<UserId> {
@@ -187,12 +229,25 @@ impl ChatApp {
         Ok(())
     }
 
-    /// Create a new channel with a signed Genesis block and sync membership to sibling devices.
+    /// Create a new text channel with a signed Genesis block and sync membership to sibling devices.
     pub fn create_channel(
         &mut self,
         name: String,
     ) -> Result<(ConversationId, MessageBlock), error::ChatAppError> {
-        let (conv_id, block) = self.store.lock().unwrap().create_channel(name)?;
+        self.create_channel_with_kind(name, ChannelKind::Text)
+    }
+
+    /// Create a new Text, Voice, or Video channel with a signed Genesis block and sync membership.
+    pub fn create_channel_with_kind(
+        &mut self,
+        name: String,
+        kind: ChannelKind,
+    ) -> Result<(ConversationId, MessageBlock), error::ChatAppError> {
+        let (conv_id, block) = self
+            .store
+            .lock()
+            .unwrap()
+            .create_channel_with_kind(name, kind)?;
         self.chat_dispatch(ToChat::BroadcastAccountState);
         self.chat_dispatch(ToChat::BroadcastBlock {
             conversation_id: conv_id.clone(),
@@ -202,35 +257,701 @@ impl ChatApp {
         Ok((conv_id, block))
     }
 
-    /// Leave a channel (removes it from the user's synced `AccountStateLog`).
+    /// Leave a channel (drops from any active call in that channel first and removes it from `AccountStateLog`).
     pub fn leave_channel(
         &mut self,
         conversation_id: ConversationId,
     ) -> Result<(), error::ChatAppError> {
+        if self.calls.lock().unwrap().active_conversation_id().as_ref() == Some(&conversation_id) {
+            let _ = self.drop_call();
+        }
         self.store.lock().unwrap().leave_channel(conversation_id)?;
         self.chat_dispatch(ToChat::BroadcastAccountState);
         Ok(())
     }
 
-    /// Invite a contact from Direct Messages to a channel, recording a signed `InviteMember` block
-    /// and sending the channel invite + history over libp2p to the contact's online devices.
+    /// Invite a contact from Direct Messages to a channel (Text, Voice, or Video), recording a signed
+    /// `InviteMember` block and sending the channel invite + history over libp2p.
     pub fn invite_user_to_channel(
         &mut self,
         conversation_id: ConversationId,
         channel_name: String,
         invitee_user_id: UserId,
     ) -> Result<MessageBlock, error::ChatAppError> {
-        let block = self.store.lock().unwrap().invite_to_channel(
-            &conversation_id,
-            channel_name.clone(),
-            invitee_user_id.clone(),
-        )?;
+        let (block, channel_kind) = {
+            let mut store = self.store.lock().unwrap();
+            let kind = store.channel_kind(&conversation_id);
+            let block = store.invite_to_channel(
+                &conversation_id,
+                channel_name.clone(),
+                invitee_user_id.clone(),
+            )?;
+            (block, kind)
+        };
         self.chat_dispatch(ToChat::SendChannelInvite {
             conversation_id,
             channel_name,
+            channel_kind,
             invitee_user_id,
         });
         Ok(block)
+    }
+
+    // ========================================================================
+    // Voice / Video Call Management & Device Settings
+    // ========================================================================
+
+    /// Return the current persisted audio/video device & DSP settings.
+    pub fn media_settings(&self) -> MediaSettings {
+        self.store.lock().unwrap().media_settings().clone()
+    }
+
+    /// Persist updated audio/video device settings and hot-apply them to any active call.
+    pub fn update_media_settings(
+        &mut self,
+        settings: MediaSettings,
+    ) -> Result<MediaSettings, error::ChatAppError> {
+        let prev = self.media_settings();
+        let saved = self.store.lock().unwrap().update_media_settings(settings)?;
+
+        let device_changed = prev.input_device != saved.input_device
+            || prev.output_device != saved.output_device
+            || prev.video_device != saved.video_device;
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.mic_test.is_some() {
+                self.mic_test = Some(NativeMicTestHandle::start(saved.clone()));
+            }
+            if self.camera_test.is_some() {
+                self.camera_test = Some(NativeCameraTestHandle::start(saved.clone()));
+            }
+            if let Some(ref handle) = self.media_handle {
+                if !device_changed {
+                    handle.update_settings(saved.clone());
+                }
+            }
+        }
+
+        // If hardware device selection changed during an active call, restart media engine seamlessly.
+        if device_changed {
+            let active_id = self.calls.lock().unwrap().active_conversation_id();
+            if let Some(cid) = active_id {
+                self.restart_native_media_engine(&cid);
+            }
+        } else {
+            let _ = device_changed;
+        }
+
+        Ok(saved)
+    }
+
+    /// Enumerate available OS microphones, speakers, and cameras.
+    pub fn enumerate_media_devices(&self) -> DeviceInventory {
+        enumerate_media_devices()
+    }
+
+    /// Start a standalone microphone test (for Settings UI level meter).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn start_mic_test(&mut self) {
+        let settings = self.media_settings();
+        self.mic_test = Some(NativeMicTestHandle::start(settings));
+    }
+
+    /// Stop the standalone microphone test.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn stop_mic_test(&mut self) {
+        self.mic_test = None;
+    }
+
+    /// Return `(active, level_0_to_100, speaking, status_label)` for the Settings mic test.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn mic_test_status(&self) -> (bool, u8, bool, String) {
+        match &self.mic_test {
+            Some(h) => (true, h.level(), h.speaking(), h.status().to_string()),
+            None => (false, 0, false, "Mic test stopped".to_string()),
+        }
+    }
+
+    /// Play a short 2-note test chime on the configured Audio Output Device.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn test_speaker(&self) -> Result<String, error::ChatAppError> {
+        let settings = self.media_settings();
+        play_speaker_test_tone(&settings).map_err(error::ChatAppError::CallError)
+    }
+
+    /// Start a standalone live camera preview (for the Settings panel).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn start_camera_test(&mut self) {
+        let settings = self.media_settings();
+        self.camera_test = Some(NativeCameraTestHandle::start(settings));
+    }
+
+    /// Stop the standalone live camera preview.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn stop_camera_test(&mut self) {
+        self.camera_test = None;
+    }
+
+    /// Return `(active, latest_frame, status_label)` for the Settings live camera preview.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn camera_test_status(&self) -> (bool, Option<VideoFrame>, String) {
+        match &self.camera_test {
+            Some(h) => (true, h.latest_frame(), h.status().to_string()),
+            None => (false, None, "Camera preview stopped".to_string()),
+        }
+    }
+
+    /// Join an active voice or video call in `conversation_id`.
+    /// If already in another call, automatically drops the previous call first.
+    pub fn join_call(
+        &mut self,
+        conversation_id: ConversationId,
+    ) -> Result<ActiveCallSnapshot, error::ChatAppError> {
+        let (channel_name, channel_kind, settings, local_uid, local_peer, display_name) = {
+            let mut store = self.store.lock().unwrap();
+            let kind = store.channel_kind(&conversation_id);
+            if !kind.is_call_channel() {
+                return Err(error::ChatAppError::CallError(format!(
+                    "Channel {conversation_id} is a Text channel; create a Voice or Video channel to start a call"
+                )));
+            }
+            let _ = store.ensure_conversation_key(&conversation_id)?;
+            let name = store
+                .account_state_view()
+                .channels
+                .get(&conversation_id)
+                .cloned()
+                .or_else(|| {
+                    store
+                        .conversation(&conversation_id)
+                        .and_then(|l| l.title())
+                })
+                .unwrap_or_else(|| conversation_id.as_str().to_string());
+            (
+                name,
+                kind,
+                store.media_settings().clone(),
+                store.user_id().clone(),
+                store.device_peer_id(),
+                store.display_name(),
+            )
+        };
+
+        // If already in this exact call, return the live snapshot.
+        if self.calls.lock().unwrap().active_conversation_id().as_ref() == Some(&conversation_id) {
+            if let Some(snap) = self.active_call() {
+                return Ok(snap);
+            }
+        }
+
+        // Stop standalone Settings mic/camera tests before opening live call devices.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.mic_test = None;
+            self.camera_test = None;
+        }
+
+        // If in a different call, drop it cleanly first.
+        if self.calls.lock().unwrap().active_session.is_some() {
+            let _ = self.drop_call();
+        }
+
+        let muted = settings.input_muted;
+        let deafened = settings.output_deafened;
+        let video_enabled = channel_kind.supports_video() && settings.camera_enabled_on_join;
+
+        let ts = now_ms();
+        {
+            let mut calls = self.calls.lock().unwrap();
+            calls.active_session = Some(LocalCallSession {
+                conversation_id: conversation_id.clone(),
+                channel_name,
+                channel_kind,
+                muted,
+                deafened,
+                video_enabled,
+                speaking: false,
+                audio_level: 0,
+                audio_engine_status: "Initializing audio...".to_string(),
+                video_engine_status: if channel_kind.supports_video() {
+                    "Initializing camera...".to_string()
+                } else {
+                    "Voice only".to_string()
+                },
+                local_video_frame: None,
+                remote_video_frames: BTreeMap::new(),
+                tx_audio_packets: 0,
+                rx_audio_packets: 0,
+                tx_video_frames: 0,
+                rx_video_frames: 0,
+                audio_seq: 0,
+                video_seq: 0,
+            });
+            calls.upsert_participant(
+                &conversation_id,
+                CallParticipant {
+                    user_id: local_uid,
+                    device_peer_id: local_peer,
+                    display_name,
+                    muted,
+                    deafened,
+                    video_enabled,
+                    speaking: false,
+                    audio_level: 0,
+                    joined_at_ms: ts,
+                    last_seen_ms: ts,
+                },
+            );
+        }
+
+        self.restart_native_media_engine(&conversation_id);
+
+        // Broadcast Join signal to channel peers and query their current call state.
+        self.chat_dispatch(ToChat::SendCallSignal {
+            conversation_id: conversation_id.clone(),
+            action: CallSignalAction::Join {
+                muted,
+                deafened,
+                video_enabled,
+            },
+        });
+        let _ = self.app_tx.unbounded_send(ToApp::CallParticipantsUpdated {
+            conversation_id,
+        });
+
+        self.active_call()
+            .ok_or_else(|| error::ChatAppError::CallError("failed to initialize call".into()))
+    }
+
+    /// Drop (leave) the currently active voice/video call without leaving the channel.
+    pub fn drop_call(&mut self) -> Result<(), error::ChatAppError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(handle) = self.media_handle.take() {
+                handle.stop();
+            }
+        }
+        self.audio_mixer.lock().unwrap().clear();
+
+        let local_peer = self.device_peer_id();
+        let left_conv = {
+            let mut calls = self.calls.lock().unwrap();
+            if let Some(session) = calls.active_session.take() {
+                calls.remove_participant(&session.conversation_id, &local_peer);
+                Some(session.conversation_id)
+            } else {
+                None
+            }
+        };
+
+        if let Some(conversation_id) = left_conv {
+            self.chat_dispatch(ToChat::SendCallSignal {
+                conversation_id: conversation_id.clone(),
+                action: CallSignalAction::Leave,
+            });
+            let _ = self.app_tx.unbounded_send(ToApp::CallParticipantsUpdated {
+                conversation_id,
+            });
+        }
+        Ok(())
+    }
+
+    /// Toggle microphone mute during an active call. Returns the new `muted` state.
+    pub fn toggle_mute(&mut self) -> Result<bool, error::ChatAppError> {
+        let local_peer = self.device_peer_id();
+        let updated = {
+            let mut calls = self.calls.lock().unwrap();
+            let Some(session) = calls.active_session.as_mut() else {
+                return Err(error::ChatAppError::CallError("not in an active call".into()));
+            };
+            session.muted = !session.muted;
+            if session.muted {
+                session.speaking = false;
+                session.audio_level = 0;
+            }
+            let cid = session.conversation_id.clone();
+            let muted = session.muted;
+            let deafened = session.deafened;
+            let video_enabled = session.video_enabled;
+            if let Some(p) = calls
+                .rosters
+                .get_mut(&cid)
+                .and_then(|m| m.get_mut(&local_peer))
+            {
+                p.muted = muted;
+                if muted {
+                    p.speaking = false;
+                    p.audio_level = 0;
+                }
+            }
+            (cid, muted, deafened, video_enabled)
+        };
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(ref handle) = self.media_handle {
+            handle.set_muted(updated.1);
+        }
+
+        self.chat_dispatch(ToChat::SendCallSignal {
+            conversation_id: updated.0.clone(),
+            action: CallSignalAction::StateUpdate {
+                muted: updated.1,
+                deafened: updated.2,
+                video_enabled: updated.3,
+                speaking: false,
+                audio_level: 0,
+            },
+        });
+        let _ = self.app_tx.unbounded_send(ToApp::CallParticipantsUpdated {
+            conversation_id: updated.0,
+        });
+        Ok(updated.1)
+    }
+
+    /// Toggle speaker deafen during an active call. Returns the new `deafened` state.
+    pub fn toggle_deafen(&mut self) -> Result<bool, error::ChatAppError> {
+        let local_peer = self.device_peer_id();
+        let updated = {
+            let mut calls = self.calls.lock().unwrap();
+            let Some(session) = calls.active_session.as_mut() else {
+                return Err(error::ChatAppError::CallError("not in an active call".into()));
+            };
+            session.deafened = !session.deafened;
+            let cid = session.conversation_id.clone();
+            let muted = session.muted;
+            let deafened = session.deafened;
+            let video_enabled = session.video_enabled;
+            let speaking = session.speaking;
+            let audio_level = session.audio_level;
+            if let Some(p) = calls
+                .rosters
+                .get_mut(&cid)
+                .and_then(|m| m.get_mut(&local_peer))
+            {
+                p.deafened = deafened;
+            }
+            (cid, muted, deafened, video_enabled, speaking, audio_level)
+        };
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(ref handle) = self.media_handle {
+            handle.set_deafened(updated.2);
+        }
+
+        self.chat_dispatch(ToChat::SendCallSignal {
+            conversation_id: updated.0.clone(),
+            action: CallSignalAction::StateUpdate {
+                muted: updated.1,
+                deafened: updated.2,
+                video_enabled: updated.3,
+                speaking: updated.4,
+                audio_level: updated.5,
+            },
+        });
+        let _ = self.app_tx.unbounded_send(ToApp::CallParticipantsUpdated {
+            conversation_id: updated.0,
+        });
+        Ok(updated.2)
+    }
+
+    /// Toggle camera on/off during an active Video channel call. Returns the new `video_enabled` state.
+    pub fn toggle_video(&mut self) -> Result<bool, error::ChatAppError> {
+        let local_peer = self.device_peer_id();
+        let updated = {
+            let mut calls = self.calls.lock().unwrap();
+            let Some(session) = calls.active_session.as_mut() else {
+                return Err(error::ChatAppError::CallError("not in an active call".into()));
+            };
+            if !session.channel_kind.supports_video() {
+                return Err(error::ChatAppError::CallError(
+                    "camera is only available in Video channels".into(),
+                ));
+            }
+            session.video_enabled = !session.video_enabled;
+            if !session.video_enabled {
+                session.local_video_frame = None;
+            }
+            let cid = session.conversation_id.clone();
+            let muted = session.muted;
+            let deafened = session.deafened;
+            let video_enabled = session.video_enabled;
+            let speaking = session.speaking;
+            let audio_level = session.audio_level;
+            if let Some(p) = calls
+                .rosters
+                .get_mut(&cid)
+                .and_then(|m| m.get_mut(&local_peer))
+            {
+                p.video_enabled = video_enabled;
+            }
+            (cid, muted, deafened, video_enabled, speaking, audio_level)
+        };
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(ref handle) = self.media_handle {
+            handle.set_video_enabled(updated.3);
+        }
+
+        self.chat_dispatch(ToChat::SendCallSignal {
+            conversation_id: updated.0.clone(),
+            action: CallSignalAction::StateUpdate {
+                muted: updated.1,
+                deafened: updated.2,
+                video_enabled: updated.3,
+                speaking: updated.4,
+                audio_level: updated.5,
+            },
+        });
+        let _ = self.app_tx.unbounded_send(ToApp::CallParticipantsUpdated {
+            conversation_id: updated.0,
+        });
+        Ok(updated.3)
+    }
+
+    /// Snapshot of the currently active voice/video call (if joined).
+    pub fn active_call(&self) -> Option<ActiveCallSnapshot> {
+        self.calls.lock().unwrap().snapshot()
+    }
+
+    /// List active call participants for any voice/video channel (even if we have not joined).
+    pub fn call_participants_for(&self, conversation_id: &ConversationId) -> Vec<CallParticipant> {
+        self.calls.lock().unwrap().participants_for(conversation_id)
+    }
+
+    /// Map of `ConversationId -> participant_count` for all channels with active callers.
+    pub fn all_call_counts(&self) -> BTreeMap<ConversationId, usize> {
+        self.calls.lock().unwrap().all_call_counts()
+    }
+
+    /// Submit a locally captured audio frame (G.711 μ-law bytes) from an external capture source
+    /// (such as browser WebAudio/MediaDevices on WASM or integration tests) for E2EE P2P broadcast.
+    pub fn push_external_audio_frame(
+        &mut self,
+        mulaw_bytes: Vec<u8>,
+        sample_rate_hz: u32,
+        speaking: bool,
+        audio_level: u8,
+    ) {
+        let local_peer = self.device_peer_id();
+        let active_cid = {
+            let mut calls = self.calls.lock().unwrap();
+            if let Some(session) = calls.active_session.as_mut() {
+                if session.muted {
+                    return;
+                }
+                session.speaking = speaking;
+                session.audio_level = audio_level;
+                let cid = session.conversation_id.clone();
+                if let Some(p) = calls
+                    .rosters
+                    .get_mut(&cid)
+                    .and_then(|m| m.get_mut(&local_peer))
+                {
+                    p.speaking = speaking;
+                    p.audio_level = audio_level;
+                    p.last_seen_ms = now_ms();
+                }
+                Some(cid)
+            } else {
+                None
+            }
+        };
+        if let Some(conversation_id) = active_cid {
+            self.chat_dispatch(ToChat::SendMediaPacket {
+                conversation_id,
+                media_kind: EncryptedMediaKind::AudioMulaw { sample_rate_hz },
+                payload: mulaw_bytes,
+            });
+        }
+    }
+
+    /// Submit a locally captured RGB24 `VideoFrame` from an external capture source
+    /// (such as browser `<canvas>` / `getUserMedia` on WASM or integration tests) for E2EE P2P broadcast.
+    pub fn push_external_video_frame(&mut self, frame: VideoFrame) {
+        if !frame.is_valid() {
+            return;
+        }
+        let active_cid = {
+            let mut calls = self.calls.lock().unwrap();
+            if let Some(session) = calls.active_session.as_mut() {
+                if !session.video_enabled || !session.channel_kind.supports_video() {
+                    return;
+                }
+                session.local_video_frame = Some(frame.clone());
+                Some(session.conversation_id.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(conversation_id) = active_cid {
+            self.chat_dispatch(ToChat::SendMediaPacket {
+                conversation_id: conversation_id.clone(),
+                media_kind: EncryptedMediaKind::VideoRgb {
+                    width: frame.width,
+                    height: frame.height,
+                },
+                payload: frame.rgb,
+            });
+            let _ = self.app_tx.unbounded_send(ToApp::CallMediaUpdated {
+                conversation_id,
+            });
+        }
+    }
+
+    fn restart_native_media_engine(&mut self, conversation_id: &ConversationId) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(old) = self.media_handle.take() {
+                old.stop();
+            }
+
+            let settings = self.media_settings();
+            let local_peer = self.device_peer_id();
+            let (muted, deafened, is_video_chan, video_enabled) = {
+                let calls = self.calls.lock().unwrap();
+                let Some(s) = &calls.active_session else {
+                    return;
+                };
+                (
+                    s.muted,
+                    s.deafened,
+                    s.channel_kind.supports_video(),
+                    s.video_enabled,
+                )
+            };
+
+            let calls_cb = self.calls.clone();
+            let behavior_cb = self.chat_behavior.clone();
+            let app_tx_cb = self.app_tx.clone();
+            let cid = conversation_id.clone();
+
+            let handle = NativeCallMediaHandle::start(
+                settings,
+                muted,
+                deafened,
+                is_video_chan,
+                video_enabled,
+                self.audio_mixer.clone(),
+                move |event| match event {
+                    OutboundMediaEvent::AudioFrame {
+                        mulaw_bytes,
+                        sample_rate_hz,
+                        speaking,
+                        level,
+                    } => {
+                        {
+                            let mut calls = calls_cb.lock().unwrap();
+                            if let Some(s) = calls.active_session.as_mut() {
+                                if s.conversation_id == cid {
+                                    s.speaking = speaking;
+                                    s.audio_level = level;
+                                }
+                            }
+                            if let Some(p) = calls
+                                .rosters
+                                .get_mut(&cid)
+                                .and_then(|m| m.get_mut(&local_peer))
+                            {
+                                p.speaking = speaking;
+                                p.audio_level = level;
+                                p.last_seen_ms = now_ms();
+                            }
+                        }
+                        behavior_cb.send(ToChat::SendMediaPacket {
+                            conversation_id: cid.clone(),
+                            media_kind: EncryptedMediaKind::AudioMulaw { sample_rate_hz },
+                            payload: mulaw_bytes,
+                        });
+                    }
+                    OutboundMediaEvent::VoiceState { speaking, level } => {
+                        let signal_info = {
+                            let mut calls = calls_cb.lock().unwrap();
+                            let mut out = None;
+                            if let Some(s) = calls.active_session.as_mut() {
+                                if s.conversation_id == cid {
+                                    let changed = s.speaking != speaking;
+                                    s.speaking = speaking;
+                                    s.audio_level = level;
+                                    if changed {
+                                        out = Some((s.muted, s.deafened, s.video_enabled));
+                                    }
+                                }
+                            }
+                            if let Some(p) = calls
+                                .rosters
+                                .get_mut(&cid)
+                                .and_then(|m| m.get_mut(&local_peer))
+                            {
+                                p.speaking = speaking;
+                                p.audio_level = level;
+                                p.last_seen_ms = now_ms();
+                            }
+                            out
+                        };
+                        if let Some((m, d, v)) = signal_info {
+                            behavior_cb.send(ToChat::SendCallSignal {
+                                conversation_id: cid.clone(),
+                                action: CallSignalAction::StateUpdate {
+                                    muted: m,
+                                    deafened: d,
+                                    video_enabled: v,
+                                    speaking,
+                                    audio_level: level,
+                                },
+                            });
+                        }
+                    }
+                    OutboundMediaEvent::VideoFrame(frame) => {
+                        let width = frame.width;
+                        let height = frame.height;
+                        let rgb = frame.rgb.clone();
+                        {
+                            let mut calls = calls_cb.lock().unwrap();
+                            if let Some(s) = calls.active_session.as_mut() {
+                                if s.conversation_id == cid {
+                                    s.local_video_frame = Some(frame);
+                                }
+                            }
+                        }
+                        behavior_cb.send(ToChat::SendMediaPacket {
+                            conversation_id: cid.clone(),
+                            media_kind: EncryptedMediaKind::VideoRgb { width, height },
+                            payload: rgb,
+                        });
+                        let _ = app_tx_cb.unbounded_send(ToApp::CallMediaUpdated {
+                            conversation_id: cid.clone(),
+                        });
+                    }
+                },
+            );
+
+            {
+                let mut calls = self.calls.lock().unwrap();
+                if let Some(s) = calls.active_session.as_mut() {
+                    if &s.conversation_id == conversation_id {
+                        s.audio_engine_status = handle.audio_status().to_string();
+                        s.video_engine_status = handle.video_status().to_string();
+                    }
+                }
+            }
+            self.media_handle = Some(handle);
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut calls = self.calls.lock().unwrap();
+            if let Some(s) = calls.active_session.as_mut() {
+                if &s.conversation_id == conversation_id {
+                    s.audio_engine_status = "Browser WebAudio (ready)".to_string();
+                    s.video_engine_status = if s.channel_kind.supports_video() {
+                        "Browser MediaDevices (ready)".to_string()
+                    } else {
+                        "Voice only".to_string()
+                    };
+                }
+            }
+        }
     }
 
     /// Return ordered blocks for `conversation_id` with end-to-end encrypted payloads decrypted
@@ -367,6 +1088,12 @@ impl ChatApp {
 
 impl Drop for ChatApp {
     fn drop(&mut self) {
+        let _ = self.drop_call();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.mic_test = None;
+            self.camera_test = None;
+        }
         self.chat_behavior.send(ToChat::Shutdown);
     }
 }
@@ -421,7 +1148,20 @@ pub enum ToApp {
     ChannelInvited {
         conversation_id: ConversationId,
         channel_name: String,
+        channel_kind: ChannelKind,
         inviter_user_id: UserId,
+    },
+    CallParticipantsUpdated {
+        conversation_id: ConversationId,
+    },
+    CallMediaUpdated {
+        conversation_id: ConversationId,
+    },
+    AudioFrameReceived {
+        conversation_id: ConversationId,
+        sender_user_id: UserId,
+        sample_rate_hz: u32,
+        mulaw_bytes: Vec<u8>,
     },
     MailboxEnvelopesReceived(Vec<MailboxEnvelope>),
     Error(String),

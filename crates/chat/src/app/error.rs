@@ -14,6 +14,8 @@ pub enum ChatAppError {
     SerializationError(#[from] serde_json::Error),
     #[error("invalid ticket: {0}")]
     TicketError(String),
+    #[error("call error: {0}")]
+    CallError(String),
     #[error("missing swarm sender.")]
     MissingSender,
 }

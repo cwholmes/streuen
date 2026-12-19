@@ -11,6 +11,7 @@ pub struct NavBar {
     dm_count: usize,
     channel_count: usize,
     connected_peers: usize,
+    active_call_banner: Option<String>,
 }
 
 impl NavBar {
@@ -18,10 +19,17 @@ impl NavBar {
         self.index = index;
     }
 
-    pub fn update_counts(&mut self, dm_count: usize, channel_count: usize, connected_peers: usize) {
+    pub fn update_counts(
+        &mut self,
+        dm_count: usize,
+        channel_count: usize,
+        connected_peers: usize,
+        active_call_banner: Option<String>,
+    ) {
         self.dm_count = dm_count;
         self.channel_count = channel_count;
         self.connected_peers = connected_peers;
+        self.active_call_banner = active_call_banner;
     }
 }
 
@@ -32,6 +40,7 @@ impl Default for NavBar {
             dm_count: 0,
             channel_count: 0,
             connected_peers: 0,
+            active_call_banner: None,
         }
     }
 }
@@ -61,17 +70,40 @@ impl Widget for &NavBar {
             })
             .collect();
 
-        let peer_indicator = if self.connected_peers > 0 {
+        let base_indicator = if self.connected_peers > 0 {
             format!(" Streuen P2P · ● {} peer(s) ", self.connected_peers)
         } else {
             " Streuen P2P · ○ searching... ".to_string()
         };
+        let (title_line, border_color) = match &self.active_call_banner {
+            Some(call) => (
+                Line::from(vec![
+                    Span::styled(base_indicator, Style::default().fg(Color::Cyan)),
+                    Span::styled(
+                        format!(" ● LIVE CALL: {call} "),
+                        Style::default()
+                            .fg(Color::Black)
+                            .bg(Color::LightGreen)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(" "),
+                ]),
+                Color::LightGreen,
+            ),
+            None => (
+                Line::from(Span::styled(
+                    base_indicator,
+                    Style::default().fg(Color::Cyan),
+                )),
+                Color::Cyan,
+            ),
+        };
 
         let block = Block::default()
-            .title(peer_indicator)
+            .title(title_line)
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::Cyan));
+            .border_style(Style::default().fg(border_color));
 
         let tabs = Tabs::new(nav_spans)
             .block(block)

@@ -8,7 +8,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Widget},
 };
-use streuen_storage::{ContactRecord, ConversationId, MessageBlock, UserId};
+use streuen_storage::{ChannelInfo, ContactRecord, ConversationId, MessageBlock, UserId};
 
 use crate::event::{AppEvent, EventSender};
 use crate::ui::chat_view::render_message_pane;
@@ -40,7 +40,7 @@ pub struct DirectMessages {
     contacts: Vec<ContactRecord>,
     online_users: HashSet<UserId>,
     nicknames: HashMap<UserId, String>,
-    channels: Vec<(ConversationId, String)>,
+    channels: Vec<ChannelInfo>,
     channel_members: HashMap<ConversationId, Vec<UserId>>,
     messages_by_conv: HashMap<ConversationId, Vec<MessageBlock>>,
     selected_idx: usize,
@@ -147,13 +147,18 @@ impl DirectMessages {
                 .insert(dm_id.clone(), chat_app.messages_for(&dm_id));
         }
 
-        self.channels = chat_app.channels();
-        self.channels
-            .sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+        self.channels = chat_app.channels_with_info();
+        self.channels.sort_by(|a, b| {
+            a.kind
+                .cmp(&b.kind)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
         self.channel_members.clear();
-        for (cid, _) in &self.channels {
-            self.channel_members
-                .insert(cid.clone(), chat_app.channel_participants(cid));
+        for ch in &self.channels {
+            self.channel_members.insert(
+                ch.conversation_id.clone(),
+                chat_app.channel_participants(&ch.conversation_id),
+            );
         }
 
         if let Some(prev_uid) = prev_selected_uid {
@@ -332,7 +337,7 @@ impl Widget for &DirectMessages {
 
 fn render_dm_modal(
     modal: &DmModal,
-    channels: &[(ConversationId, String)],
+    channels: &[ChannelInfo],
     channel_members: &HashMap<ConversationId, Vec<UserId>>,
     area: Rect,
     buf: &mut Buffer,
@@ -449,9 +454,9 @@ fn render_dm_modal(
                 let items: Vec<ListItem> = channels
                     .iter()
                     .enumerate()
-                    .map(|(i, (cid, name))| {
+                    .map(|(i, ch)| {
                         let already = channel_members
-                            .get(cid)
+                            .get(&ch.conversation_id)
                             .map(|m| m.contains(contact_user_id))
                             .unwrap_or(false);
                         let is_sel = i == *selected_channel;
@@ -467,7 +472,13 @@ fn render_dm_modal(
                         } else {
                             Style::default().fg(Color::White)
                         };
-                        ListItem::new(format!("{prefix}#{name}{suffix}")).style(style)
+                        ListItem::new(format!(
+                            "{prefix}{} {} [{}]{suffix}",
+                            ch.kind.icon(),
+                            ch.name,
+                            ch.kind.label()
+                        ))
+                        .style(style)
                     })
                     .collect();
 
@@ -558,10 +569,10 @@ impl super::Handler for DirectMessages {
                         return Ok(());
                     }
                     KeyCode::Enter => {
-                        if let Some((cid, cname)) = self.channels.get(selected_channel) {
+                        if let Some(ch) = self.channels.get(selected_channel) {
                             event_sender.send(AppEvent::InviteUserToChannel {
-                                conversation_id: cid.clone(),
-                                channel_name: cname.clone(),
+                                conversation_id: ch.conversation_id.clone(),
+                                channel_name: ch.name.clone(),
                                 invitee_user_id: contact_user_id,
                                 invitee_nickname: contact_nickname,
                             })?;

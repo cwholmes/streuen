@@ -18,11 +18,16 @@ use streuen_storage::{
 };
 
 use crate::app::{self, ToApp};
+use crate::call::{
+    CallParticipant, CallParticipantWire, CallRegistry, CallSignalAction, EncryptedMediaKind,
+    VideoFrame, media_packet_aad,
+};
 use crate::discovery::{
     PairingTicket, derive_kad_provider_key, derive_rendezvous_namespace, epoch_day,
 };
 use crate::libp2p::behaviour::{ChatBehaviourEvent, ChatToSwarm};
 use crate::libp2p::protocol::{SyncRequest, SyncResponse};
+use crate::media::{AudioMixer, decode_mulaw_f32};
 
 pub const SYNC_PROTOCOL: StreamProtocol = StreamProtocol::new("/streuen/sync/0.1.0");
 
@@ -40,6 +45,8 @@ pub(crate) struct SharedSwarmState {
     pub connected_peers: Arc<Mutex<HashSet<PeerId>>>,
     pub active_pairing: Arc<Mutex<Option<ActivePairing>>>,
     pub mailbox: Arc<Mutex<MailboxStore>>,
+    pub calls: Arc<Mutex<CallRegistry>>,
+    pub audio_mixer: Arc<Mutex<AudioMixer>>,
     pub app_tx: UnboundedSender<ToApp>,
 }
 
@@ -154,7 +161,15 @@ fn trigger_sync_with_peer(
     peer_kem_cache: &HashMap<PeerId, HybridKemPublicKey>,
     peer_id: PeerId,
 ) {
-    let (local_uid, peer_uid, conv_heads, account_heads, sibling_wrapped_keys, missing_keys, my_kem) = {
+    let (
+        local_uid,
+        peer_uid,
+        conv_heads,
+        account_heads,
+        sibling_wrapped_keys,
+        missing_keys,
+        my_kem,
+    ) = {
         let store = shared.store.lock().unwrap();
         let local_uid = store.user_id().clone();
         let peer_uid = store.user_id_for_device(&peer_id);
@@ -176,9 +191,7 @@ fn trigger_sync_with_peer(
                     .unwrap_or_default();
                 let mut list = vec![(dm_id, dm_heads)];
                 for conv in store.all_conversations() {
-                    if conv.conversation_id.as_str().starts_with("chan:")
-                        && conv.participants().contains(uid)
-                    {
+                    if conv.conversation_id.is_channel() && conv.participants().contains(uid) {
                         let heads = conv.heads();
                         list.push((conv.conversation_id, heads));
                     }
@@ -194,7 +207,8 @@ fn trigger_sync_with_peer(
         };
         // Proactively wrap and deliver ALL conversation keys to authorized sibling devices
         // (and all shared-conversation keys to contacts) so no device is ever stuck awaiting a PQ key!
-        let wrapped_keys = if let Some(kem_pub) = lookup_peer_kem(&store, peer_kem_cache, &peer_id) {
+        let wrapped_keys = if let Some(kem_pub) = lookup_peer_kem(&store, peer_kem_cache, &peer_id)
+        {
             if is_sibling {
                 store
                     .export_wrapped_keys_for_device(&kem_pub)
@@ -202,7 +216,8 @@ fn trigger_sync_with_peer(
             } else {
                 let mut wk = Vec::new();
                 for (cid, _) in &conv_heads {
-                    if let Ok(mut keys) = store.wrap_conversation_keys_for_kem(cid, None, &kem_pub) {
+                    if let Ok(mut keys) = store.wrap_conversation_keys_for_kem(cid, None, &kem_pub)
+                    {
                         wk.append(&mut keys);
                     }
                 }
@@ -263,14 +278,51 @@ fn trigger_sync_with_peer(
             .send_request(&peer_id, SyncRequest::SyncAccountHeads { heads });
     }
 
+    let active_call_info = {
+        let calls = shared.calls.lock().unwrap();
+        calls.active_session.as_ref().map(|s| {
+            (
+                s.conversation_id.clone(),
+                s.muted,
+                s.deafened,
+                s.video_enabled,
+            )
+        })
+    };
+
     for (conversation_id, heads) in conv_heads {
+        let is_call_chan = conversation_id
+            .channel_kind()
+            .map(|k| k.is_call_channel())
+            .unwrap_or(false);
         swarm.behaviour_mut().request_response.send_request(
             &peer_id,
             SyncRequest::SyncHeads {
-                conversation_id,
+                conversation_id: conversation_id.clone(),
                 heads,
             },
         );
+        if is_call_chan {
+            let action = match &active_call_info {
+                Some((active_cid, muted, deafened, video_enabled))
+                    if active_cid == &conversation_id =>
+                {
+                    CallSignalAction::Join {
+                        muted: *muted,
+                        deafened: *deafened,
+                        video_enabled: *video_enabled,
+                    }
+                }
+                _ => CallSignalAction::QueryState,
+            };
+            swarm.behaviour_mut().request_response.send_request(
+                &peer_id,
+                SyncRequest::CallSignal {
+                    conversation_id,
+                    action,
+                },
+            );
+        }
     }
 
     tracing::debug!(
@@ -370,7 +422,8 @@ fn fan_out_block(
         targets
             .into_iter()
             .map(|peer| {
-                let wrapped = wrap_conv_keys_for_peer(&store, peer_kem_cache, conversation_id, &peer);
+                let wrapped =
+                    wrap_conv_keys_for_peer(&store, peer_kem_cache, conversation_id, &peer);
                 (peer, chains.clone(), wrapped)
             })
             .collect()
@@ -410,7 +463,7 @@ async fn run_swarm_loop(mut swarm: Swarm<behaviour::ChatBehaviour>, shared: Shar
                     emit(&shared, ToApp::ListeningOn(address));
                 }
                 SwarmEvent::ConnectionEstablished { peer_id, .. } => {
-                    tracing::info!("Connected to peer: {peer_id}");
+                    tracing::debug!("Connected to peer: {peer_id}");
                     connected_peers.insert(peer_id);
                     shared.connected_peers.lock().unwrap().insert(peer_id);
                     emit(&shared, ToApp::PeerConnected(peer_id));
@@ -466,6 +519,20 @@ async fn run_swarm_loop(mut swarm: Swarm<behaviour::ChatBehaviour>, shared: Shar
                     if num_established == 0 {
                         connected_peers.remove(&peer_id);
                         shared.connected_peers.lock().unwrap().remove(&peer_id);
+                        shared.audio_mixer.lock().unwrap().remove_peer(&peer_id);
+                        let affected_calls = shared
+                            .calls
+                            .lock()
+                            .unwrap()
+                            .remove_peer_everywhere(&peer_id);
+                        for cid in affected_calls {
+                            emit(
+                                &shared,
+                                ToApp::CallParticipantsUpdated {
+                                    conversation_id: cid,
+                                },
+                            );
+                        }
                         emit(&shared, ToApp::PeerDisconnected(peer_id));
                     }
                 }
@@ -494,7 +561,10 @@ async fn run_swarm_loop(mut swarm: Swarm<behaviour::ChatBehaviour>, shared: Shar
                         ChatToSwarm::DialAddr(addr) => {
                             if let Err(err) = swarm.dial(addr.clone()) {
                                 tracing::error!("Error dialing [{addr}]: {err:?}");
-                                emit(&shared, ToApp::Error(format!("Dial failed ({addr}): {err}")));
+                                emit(
+                                    &shared,
+                                    ToApp::Error(format!("Dial failed ({addr}): {err}")),
+                                );
                             }
                         }
                         ChatToSwarm::ConnectContactTicket(ticket) => {
@@ -510,7 +580,9 @@ async fn run_swarm_loop(mut swarm: Swarm<behaviour::ChatBehaviour>, shared: Shar
                                 tracing::error!("Error dialing contact peer {peer_id}: {err:?}");
                                 emit(
                                     &shared,
-                                    ToApp::Error(format!("Failed to dial contact {peer_id}: {err}")),
+                                    ToApp::Error(format!(
+                                        "Failed to dial contact {peer_id}: {err}"
+                                    )),
                                 );
                             }
                         }
@@ -596,6 +668,7 @@ async fn run_swarm_loop(mut swarm: Swarm<behaviour::ChatBehaviour>, shared: Shar
                         ChatToSwarm::SendChannelInvite {
                             conversation_id,
                             channel_name,
+                            channel_kind,
                             invitee_user_id,
                         } => {
                             let (
@@ -606,20 +679,21 @@ async fn run_swarm_loop(mut swarm: Swarm<behaviour::ChatBehaviour>, shared: Shar
                                 other_deliveries,
                             ) = {
                                 let store = shared.store.lock().unwrap();
-                                let invitee_peers: Vec<(PeerId, Vec<WrappedConversationKey>)> = store
-                                    .device_peer_ids_for_user(&invitee_user_id)
-                                    .into_iter()
-                                    .filter(|p| connected_peers.contains(p))
-                                    .map(|p| {
-                                        let wk = wrap_conv_keys_for_peer(
-                                            &store,
-                                            &peer_kem_cache,
-                                            &conversation_id,
-                                            &p,
-                                        );
-                                        (p, wk)
-                                    })
-                                    .collect();
+                                let invitee_peers: Vec<(PeerId, Vec<WrappedConversationKey>)> =
+                                    store
+                                        .device_peer_ids_for_user(&invitee_user_id)
+                                        .into_iter()
+                                        .filter(|p| connected_peers.contains(p))
+                                        .map(|p| {
+                                            let wk = wrap_conv_keys_for_peer(
+                                                &store,
+                                                &peer_kem_cache,
+                                                &conversation_id,
+                                                &p,
+                                            );
+                                            (p, wk)
+                                        })
+                                        .collect();
                                 let inviter_chain = store.identity_chain().clone();
                                 let blocks: Vec<MessageBlock> = store
                                     .conversation(&conversation_id)
@@ -670,6 +744,7 @@ async fn run_swarm_loop(mut swarm: Swarm<behaviour::ChatBehaviour>, shared: Shar
                                     SyncRequest::ChannelInvite {
                                         conversation_id: conversation_id.clone(),
                                         channel_name: channel_name.clone(),
+                                        channel_kind: Some(channel_kind),
                                         inviter_chain: inviter_chain.clone(),
                                         wrapped_keys,
                                         blocks: blocks.clone(),
@@ -688,6 +763,134 @@ async fn run_swarm_loop(mut swarm: Swarm<behaviour::ChatBehaviour>, shared: Shar
                                             wrapped_keys,
                                         },
                                     );
+                                }
+                            }
+                        }
+                        ChatToSwarm::SendCallSignal {
+                            conversation_id,
+                            action,
+                        } => {
+                            let targets: Vec<PeerId> = {
+                                let store = shared.store.lock().unwrap();
+                                let local_peer = store.device_peer_id();
+                                let mut set = HashSet::new();
+                                for s in store.sibling_device_peer_ids() {
+                                    if connected_peers.contains(&s) {
+                                        set.insert(s);
+                                    }
+                                }
+                                let participants = store.channel_participants(&conversation_id);
+                                if participants.is_empty() {
+                                    for &p in &connected_peers {
+                                        if store.user_id_for_device(&p).is_some() {
+                                            set.insert(p);
+                                        }
+                                    }
+                                } else {
+                                    for uid in &participants {
+                                        for d in store.device_peer_ids_for_user(uid) {
+                                            if connected_peers.contains(&d) {
+                                                set.insert(d);
+                                            }
+                                        }
+                                    }
+                                }
+                                for p in
+                                    shared.calls.lock().unwrap().participants_for(&conversation_id)
+                                {
+                                    if p.device_peer_id != local_peer
+                                        && connected_peers.contains(&p.device_peer_id)
+                                    {
+                                        set.insert(p.device_peer_id);
+                                    }
+                                }
+                                set.remove(&local_peer);
+                                set.into_iter().collect()
+                            };
+                            for peer in targets {
+                                swarm.behaviour_mut().request_response.send_request(
+                                    &peer,
+                                    SyncRequest::CallSignal {
+                                        conversation_id: conversation_id.clone(),
+                                        action: action.clone(),
+                                    },
+                                );
+                            }
+                        }
+                        ChatToSwarm::SendMediaPacket {
+                            conversation_id,
+                            media_kind,
+                            payload,
+                        } => {
+                            let local_peer = { shared.store.lock().unwrap().device_peer_id() };
+                            let (targets, sequence) = {
+                                let mut calls = shared.calls.lock().unwrap();
+                                let targets: Vec<PeerId> = calls
+                                    .participants_for(&conversation_id)
+                                    .into_iter()
+                                    .map(|p| p.device_peer_id)
+                                    .filter(|pid| {
+                                        *pid != local_peer && connected_peers.contains(pid)
+                                    })
+                                    .collect();
+                                let seq = if let Some(session) = &mut calls.active_session {
+                                    if session.conversation_id == conversation_id {
+                                        match media_kind {
+                                            EncryptedMediaKind::AudioMulaw { .. } => {
+                                                session.audio_seq =
+                                                    session.audio_seq.wrapping_add(1);
+                                                if !targets.is_empty() {
+                                                    session.tx_audio_packets =
+                                                        session.tx_audio_packets.saturating_add(1);
+                                                }
+                                                session.audio_seq
+                                            }
+                                            EncryptedMediaKind::VideoRgb { .. } => {
+                                                session.video_seq =
+                                                    session.video_seq.wrapping_add(1);
+                                                if !targets.is_empty() {
+                                                    session.tx_video_frames =
+                                                        session.tx_video_frames.saturating_add(1);
+                                                }
+                                                session.video_seq
+                                            }
+                                        }
+                                    } else {
+                                        0
+                                    }
+                                } else {
+                                    0
+                                };
+                                (targets, seq)
+                            };
+
+                            if !targets.is_empty() {
+                                let aad = media_packet_aad(
+                                    &conversation_id,
+                                    &local_peer,
+                                    &media_kind,
+                                    sequence,
+                                );
+                                let encrypted = {
+                                    let mut store = shared.store.lock().unwrap();
+                                    store.encrypt_media_frame(&conversation_id, &payload, &aad)
+                                };
+                                if let Ok((epoch, key_id, nonce, salt, ciphertext)) = encrypted {
+                                    for peer in targets {
+                                        swarm.behaviour_mut().request_response.send_request(
+                                            &peer,
+                                            SyncRequest::EncryptedMediaPacket {
+                                                conversation_id: conversation_id.clone(),
+                                                media_kind: media_kind.clone(),
+                                                sequence,
+                                                epoch,
+                                                key_id,
+                                                nonce,
+                                                salt,
+                                                ciphertext: ciphertext.clone(),
+                                            },
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -1138,8 +1341,8 @@ fn handle_sync_request(
                     None => false,
                 };
                 if authorized {
-                    let kem_opt = lookup_peer_kem(&store, peer_kem_cache, &peer)
-                        .or(requester_kem_public);
+                    let kem_opt =
+                        lookup_peer_kem(&store, peer_kem_cache, &peer).or(requester_kem_public);
                     match kem_opt {
                         Some(kem_pub) => {
                             let specific = store
@@ -1179,7 +1382,8 @@ fn handle_sync_request(
             };
             if !is_sibling {
                 SyncResponse::Error {
-                    message: "account state sync is restricted to authorized sibling devices".into(),
+                    message: "account state sync is restricted to authorized sibling devices"
+                        .into(),
                 }
             } else {
                 let (local_heads, missing_from_local) = {
@@ -1293,7 +1497,8 @@ fn handle_sync_request(
                         conversations,
                         account_state,
                     )) => {
-                        if let Some(kem) = identity_chain.device_kem_public_key(&new_device_peer_id) {
+                        if let Some(kem) = identity_chain.device_kem_public_key(&new_device_peer_id)
+                        {
                             peer_kem_cache.insert(new_device_peer_id, kem);
                         }
                         emit(
@@ -1341,27 +1546,35 @@ fn handle_sync_request(
         SyncRequest::ChannelInvite {
             conversation_id,
             channel_name,
+            channel_kind,
             inviter_chain,
             wrapped_keys,
             blocks,
             author_chains,
         } => {
             let inviter_user_id = inviter_chain.user_id.clone();
-            let res = shared.store.lock().unwrap().accept_channel_invite(
-                conversation_id.clone(),
-                channel_name.clone(),
-                inviter_chain,
-                wrapped_keys,
-                blocks,
-                author_chains,
-            );
+            let res = shared
+                .store
+                .lock()
+                .unwrap()
+                .accept_channel_invite_with_kind(
+                    conversation_id.clone(),
+                    channel_name.clone(),
+                    channel_kind,
+                    inviter_chain,
+                    wrapped_keys,
+                    blocks,
+                    author_chains,
+                );
             match res {
                 Ok(_added) => {
+                    let resolved_kind = shared.store.lock().unwrap().channel_kind(&conversation_id);
                     emit(
                         shared,
                         ToApp::ChannelInvited {
                             conversation_id: conversation_id.clone(),
                             channel_name: channel_name.clone(),
+                            channel_kind: resolved_kind,
                             inviter_user_id,
                         },
                     );
@@ -1428,6 +1641,252 @@ fn handle_sync_request(
                     message: format!("Channel invite rejected: {err}"),
                 },
             }
+        }
+        SyncRequest::CallSignal {
+            conversation_id,
+            action,
+        } => {
+            let (sender_uid, sender_name) = {
+                let store = shared.store.lock().unwrap();
+                let uid = store.user_id_for_device(&peer);
+                let name = uid
+                    .as_ref()
+                    .and_then(|u| store.known_display_names().get(u).cloned())
+                    .or_else(|| uid.as_ref().map(|u| u.short()))
+                    .unwrap_or_else(|| peer.to_base58().chars().take(10).collect());
+                (uid, name)
+            };
+
+            let mut changed = false;
+            let active_participants: Vec<CallParticipantWire> = {
+                let mut calls = shared.calls.lock().unwrap();
+                if let Some(uid) = sender_uid {
+                    let ts = now_ms();
+                    match action {
+                        CallSignalAction::Join {
+                            muted,
+                            deafened,
+                            video_enabled,
+                        } => {
+                            let existing_joined = calls
+                                .rosters
+                                .get(&conversation_id)
+                                .and_then(|m| m.get(&peer))
+                                .map(|p| p.joined_at_ms)
+                                .unwrap_or(ts);
+                            calls.upsert_participant(
+                                &conversation_id,
+                                CallParticipant {
+                                    user_id: uid,
+                                    device_peer_id: peer,
+                                    display_name: sender_name,
+                                    muted,
+                                    deafened,
+                                    video_enabled,
+                                    speaking: false,
+                                    audio_level: 0,
+                                    joined_at_ms: existing_joined,
+                                    last_seen_ms: ts,
+                                },
+                            );
+                            changed = true;
+                        }
+                        CallSignalAction::Leave => {
+                            if calls.remove_participant(&conversation_id, &peer) {
+                                changed = true;
+                            }
+                            shared.audio_mixer.lock().unwrap().remove_peer(&peer);
+                        }
+                        CallSignalAction::StateUpdate {
+                            muted,
+                            deafened,
+                            video_enabled,
+                            speaking,
+                            audio_level,
+                        } => {
+                            let existing_joined = calls
+                                .rosters
+                                .get(&conversation_id)
+                                .and_then(|m| m.get(&peer))
+                                .map(|p| p.joined_at_ms)
+                                .unwrap_or(ts);
+                            calls.upsert_participant(
+                                &conversation_id,
+                                CallParticipant {
+                                    user_id: uid,
+                                    device_peer_id: peer,
+                                    display_name: sender_name,
+                                    muted,
+                                    deafened,
+                                    video_enabled,
+                                    speaking,
+                                    audio_level,
+                                    joined_at_ms: existing_joined,
+                                    last_seen_ms: ts,
+                                },
+                            );
+                            changed = true;
+                        }
+                        CallSignalAction::QueryState => {}
+                    }
+                }
+                calls
+                    .participants_for(&conversation_id)
+                    .into_iter()
+                    .map(CallParticipantWire::from)
+                    .collect()
+            };
+
+            if changed {
+                emit(
+                    shared,
+                    ToApp::CallParticipantsUpdated {
+                        conversation_id: conversation_id.clone(),
+                    },
+                );
+            }
+
+            SyncResponse::CallAck {
+                conversation_id,
+                active_participants,
+            }
+        }
+        SyncRequest::EncryptedMediaPacket {
+            conversation_id,
+            media_kind,
+            sequence,
+            epoch: _,
+            key_id,
+            nonce,
+            salt,
+            ciphertext,
+        } => {
+            let in_this_call = {
+                let calls = shared.calls.lock().unwrap();
+                calls.active_conversation_id().as_ref() == Some(&conversation_id)
+            };
+            if in_this_call {
+                let aad = media_packet_aad(&conversation_id, &peer, &media_kind, sequence);
+                let decrypted = {
+                    let store = shared.store.lock().unwrap();
+                    let sender_uid = store.user_id_for_device(&peer);
+                    let plain = store.decrypt_media_frame(
+                        &conversation_id,
+                        &key_id,
+                        &nonce,
+                        &salt,
+                        &ciphertext,
+                        &aad,
+                    );
+                    (sender_uid, plain)
+                };
+
+                if let Err(err) = &decrypted.1 {
+                    tracing::debug!(
+                        "Media decrypt failed from {peer} in {conversation_id}: {err}; requesting key {}",
+                        key_id.short()
+                    );
+                    let my_kem = shared
+                        .store
+                        .lock()
+                        .unwrap()
+                        .device_hybrid_kem_public_key()
+                        .clone();
+                    swarm.behaviour_mut().request_response.send_request(
+                        &peer,
+                        SyncRequest::RequestConversationKey {
+                            conversation_id: conversation_id.clone(),
+                            key_id,
+                            requester_kem_public: Some(my_kem),
+                        },
+                    );
+                } else if let (Some(sender_uid), Ok(plaintext)) = decrypted {
+                    match media_kind {
+                        EncryptedMediaKind::AudioMulaw { sample_rate_hz } => {
+                            let pcm = decode_mulaw_f32(&plaintext);
+                            // Compute remote peer's audio level for visual speaking indicator.
+                            let rms = if pcm.is_empty() {
+                                0.0f32
+                            } else {
+                                (pcm.iter().map(|s| s * s).sum::<f32>() / pcm.len() as f32).sqrt()
+                            };
+                            let db = if rms > 1e-6 {
+                                20.0 * rms.log10()
+                            } else {
+                                -96.0
+                            };
+                            let level =
+                                (((db + 60.0) / 60.0).clamp(0.0, 1.0) * 100.0).round() as u8;
+                            let speaking = level >= 15;
+
+                            shared.audio_mixer.lock().unwrap().push_peer_audio(
+                                peer,
+                                &pcm,
+                                sample_rate_hz,
+                            );
+
+                            {
+                                let mut calls = shared.calls.lock().unwrap();
+                                if let Some(session) = &mut calls.active_session {
+                                    if session.conversation_id == conversation_id {
+                                        session.rx_audio_packets =
+                                            session.rx_audio_packets.saturating_add(1);
+                                    }
+                                }
+                                if let Some(p) = calls
+                                    .rosters
+                                    .get_mut(&conversation_id)
+                                    .and_then(|m| m.get_mut(&peer))
+                                {
+                                    p.speaking = speaking;
+                                    p.audio_level = level;
+                                    p.last_seen_ms = now_ms();
+                                }
+                            }
+                            emit(
+                                shared,
+                                ToApp::AudioFrameReceived {
+                                    conversation_id,
+                                    sender_user_id: sender_uid,
+                                    sample_rate_hz,
+                                    mulaw_bytes: plaintext,
+                                },
+                            );
+                        }
+                        EncryptedMediaKind::VideoRgb { width, height } => {
+                            let frame = VideoFrame {
+                                width,
+                                height,
+                                rgb: plaintext,
+                            };
+                            if frame.is_valid() {
+                                {
+                                    let mut calls = shared.calls.lock().unwrap();
+                                    if let Some(session) = &mut calls.active_session {
+                                        if session.conversation_id == conversation_id {
+                                            session.rx_video_frames =
+                                                session.rx_video_frames.saturating_add(1);
+                                            session
+                                                .remote_video_frames
+                                                .insert(sender_uid.clone(), frame);
+                                        }
+                                    }
+                                    if let Some(p) = calls
+                                        .rosters
+                                        .get_mut(&conversation_id)
+                                        .and_then(|m| m.get_mut(&peer))
+                                    {
+                                        p.video_enabled = true;
+                                        p.last_seen_ms = now_ms();
+                                    }
+                                }
+                                emit(shared, ToApp::CallMediaUpdated { conversation_id });
+                            }
+                        }
+                    }
+                }
+            }
+            SyncResponse::MediaAck
         }
         SyncRequest::StoreMailboxEnvelope { envelope } => {
             shared.mailbox.lock().unwrap().store(envelope);
@@ -1741,6 +2200,42 @@ fn handle_sync_response(
                 emit(shared, ToApp::MailboxEnvelopesReceived(envelopes));
             }
         }
+        SyncResponse::CallAck {
+            conversation_id,
+            active_participants,
+        } => {
+            let local_peer = shared.store.lock().unwrap().device_peer_id();
+            let mut changed = false;
+            {
+                let mut calls = shared.calls.lock().unwrap();
+                for wire in active_participants {
+                    if wire.device_peer_id == local_peer {
+                        continue;
+                    }
+                    let participant: CallParticipant = wire.into();
+                    let prev = calls
+                        .rosters
+                        .get(&conversation_id)
+                        .and_then(|m| m.get(&participant.device_peer_id))
+                        .cloned();
+                    if prev
+                        .as_ref()
+                        .map(|p| (&p.muted, &p.deafened, &p.video_enabled))
+                        != Some((
+                            &participant.muted,
+                            &participant.deafened,
+                            &participant.video_enabled,
+                        ))
+                    {
+                        changed = true;
+                    }
+                    calls.upsert_participant(&conversation_id, participant);
+                }
+            }
+            if changed {
+                emit(shared, ToApp::CallParticipantsUpdated { conversation_id });
+            }
+        }
         SyncResponse::Error { message } => {
             emit(shared, ToApp::Error(message));
         }
@@ -1749,6 +2244,7 @@ fn handle_sync_response(
         | SyncResponse::ProfileAck
         | SyncResponse::AccountAck { .. }
         | SyncResponse::ChannelInviteAck { .. }
+        | SyncResponse::MediaAck
         | SyncResponse::MailboxStored => {}
     }
 }

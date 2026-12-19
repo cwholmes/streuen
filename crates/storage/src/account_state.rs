@@ -10,6 +10,7 @@ use crate::dag::ConversationId;
 use crate::error::StorageError;
 use crate::hash::ContentHash;
 use crate::identity::{IdentityChain, UserId};
+use crate::media::{ChannelInfo, ChannelKind};
 
 /// Contact record synchronized across a user's own devices.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +35,8 @@ pub enum AccountStateOp {
     JoinChannel {
         conversation_id: ConversationId,
         name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<ChannelKind>,
         joined_at_ms: u64,
     },
     LeaveChannel {
@@ -182,8 +185,31 @@ pub struct AccountStateView {
     pub display_name: Option<String>,
     pub contacts: BTreeMap<UserId, ContactRecord>,
     pub channels: BTreeMap<ConversationId, String>,
+    pub channel_kinds: BTreeMap<ConversationId, ChannelKind>,
     pub muted: BTreeSet<ConversationId>,
     pub read_markers: BTreeMap<ConversationId, (u64, ContentHash)>,
+}
+
+impl AccountStateView {
+    /// Return all joined channels with their resolved `ChannelKind`.
+    pub fn channel_infos(&self) -> Vec<ChannelInfo> {
+        self.channels
+            .iter()
+            .map(|(cid, name)| {
+                let kind = self
+                    .channel_kinds
+                    .get(cid)
+                    .copied()
+                    .or_else(|| cid.channel_kind())
+                    .unwrap_or(ChannelKind::Text);
+                ChannelInfo {
+                    conversation_id: cid.clone(),
+                    name: name.clone(),
+                    kind,
+                }
+            })
+            .collect()
+    }
 }
 
 /// Hash-linked CRDT log storing private account metadata synced across a user's own devices.
@@ -322,6 +348,7 @@ impl AccountStateLog {
                 AccountStateOp::JoinChannel {
                     conversation_id,
                     name,
+                    kind,
                     joined_at_ms,
                 } => {
                     let rank = (*joined_at_ms, entry.lamport_clock, entry.id);
@@ -332,6 +359,11 @@ impl AccountStateLog {
                     if replace {
                         channel_ts.insert(conversation_id.clone(), rank);
                         view.channels.insert(conversation_id.clone(), name.clone());
+                        let resolved_kind = kind
+                            .or_else(|| conversation_id.channel_kind())
+                            .unwrap_or(ChannelKind::Text);
+                        view.channel_kinds
+                            .insert(conversation_id.clone(), resolved_kind);
                     }
                 }
                 AccountStateOp::LeaveChannel {
@@ -346,6 +378,7 @@ impl AccountStateLog {
                     if replace {
                         channel_ts.insert(conversation_id.clone(), rank);
                         view.channels.remove(conversation_id);
+                        view.channel_kinds.remove(conversation_id);
                     }
                 }
                 AccountStateOp::SetMuted {

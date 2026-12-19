@@ -4,9 +4,9 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Paragraph, Widget},
+    widgets::{Block, BorderType, Borders, Paragraph, Widget},
 };
-use streuen_chat::app::ToApp;
+use streuen_chat::{ActiveCallSnapshot, DeviceInventory, app::ToApp};
 use streuen_storage::{ConversationId, UserId};
 
 use crate::event::{self, AppEvent, EventSender};
@@ -73,6 +73,7 @@ pub trait Handler {
 pub struct State {
     active_tab: ActiveTab,
     nav_bar: nav::NavBar,
+    active_call: Option<ActiveCallSnapshot>,
     home: home::Home,
     direct_messages: direct_messages::DirectMessages,
     channels: channels::Channels,
@@ -91,8 +92,16 @@ impl State {
         let contacts = chat_app.contacts();
         let channels_list = chat_app.channels();
 
+        let active_call = chat_app.active_call();
+        let active_call_banner = format_active_call_banner(active_call.as_ref());
+
         let mut nav_bar = nav::NavBar::default();
-        nav_bar.update_counts(contacts.len(), channels_list.len(), connected_peers);
+        nav_bar.update_counts(
+            contacts.len(),
+            channels_list.len(),
+            connected_peers,
+            active_call_banner,
+        );
 
         let home = home::Home::new(
             display_name.clone(),
@@ -117,11 +126,14 @@ impl State {
             linked_devices,
             connected_peers,
             chat_app.listen_addrs(),
+            chat_app.media_settings(),
+            chat_app.enumerate_media_devices(),
         );
 
         Self {
             active_tab: ActiveTab::Home,
             nav_bar,
+            active_call,
             home,
             direct_messages,
             channels,
@@ -153,6 +165,10 @@ impl State {
         self.channels.select_channel_by_id(id);
     }
 
+    pub fn refresh_media_devices(&mut self, inventory: DeviceInventory) {
+        self.settings.update_device_inventory(inventory);
+    }
+
     pub fn is_capturing_text(&self) -> bool {
         match self.active_tab {
             ActiveTab::DirectMessages => self.direct_messages.is_capturing_text(),
@@ -172,12 +188,8 @@ impl State {
 
         for ev in events {
             match ev {
-                ToApp::PeerConnected(pid) => {
-                    self.status = format!("Connected to peer {pid}");
-                }
-                ToApp::PeerDisconnected(pid) => {
-                    self.status = format!("Disconnected from peer {pid}");
-                }
+                ToApp::PeerConnected(_pid) => {}
+                ToApp::PeerDisconnected(_pid) => {}
                 ToApp::IdentitySynced {
                     user_id,
                     device_count,
@@ -191,21 +203,28 @@ impl State {
                     user_id,
                     device_peer_id,
                 } => {
-                    self.status = format!(
-                        "Paired device {device_peer_id} under {}",
-                        user_id.short()
-                    );
+                    self.status =
+                        format!("Paired device {device_peer_id} under {}", user_id.short());
                 }
                 ToApp::ChannelInvited {
                     channel_name,
+                    channel_kind,
                     inviter_user_id,
                     ..
                 } => {
                     self.status = format!(
-                        "Joined #{channel_name} (invited by {})",
+                        "Joined {}{channel_name} ({}) — invited by {}",
+                        channel_kind.icon(),
+                        channel_kind.label(),
                         inviter_user_id.short()
                     );
                 }
+                ToApp::CallParticipantsUpdated { conversation_id } => {
+                    let count = chat_app.call_participants_for(conversation_id).len();
+                    self.status =
+                        format!("Call roster updated in {conversation_id} ({count} in call)");
+                }
+                ToApp::CallMediaUpdated { .. } | ToApp::AudioFrameReceived { .. } => {}
                 ToApp::MessageReceived {
                     conversation_id, ..
                 } => {
@@ -224,8 +243,14 @@ impl State {
             }
         }
 
-        self.nav_bar
-            .update_counts(contacts_len, channels_len, connected_peers);
+        self.active_call = chat_app.active_call();
+        let active_call_banner = format_active_call_banner(self.active_call.as_ref());
+        self.nav_bar.update_counts(
+            contacts_len,
+            channels_len,
+            connected_peers,
+            active_call_banner,
+        );
         self.home.update(
             display_name.clone(),
             user_id.clone(),
@@ -242,6 +267,9 @@ impl State {
             linked_devices,
             connected_peers,
             chat_app.listen_addrs(),
+            chat_app.media_settings(),
+            chat_app.mic_test_status(),
+            chat_app.camera_test_status(),
         );
     }
 
@@ -254,30 +282,183 @@ impl State {
             ),
             ActiveTab::Channels => (self.channels.mode_label(), self.channels.hint_bar()),
             ActiveTab::Settings => (self.settings.mode_label(), self.settings.hint_bar()),
-            ActiveTab::Help => ("NORMAL", "1-5: Switch Tabs   Shift+Left/Right: Cycle   q: Quit"),
+            ActiveTab::Help => (
+                "NORMAL",
+                "1-5: Switch Tabs   Shift+Left/Right: Cycle   q: Quit",
+            ),
         }
     }
 }
 
+fn format_active_call_banner(call: Option<&ActiveCallSnapshot>) -> Option<String> {
+    let call = call?;
+    Some(format!(
+        "{}{} ({})",
+        call.channel_kind.icon(),
+        call.channel_name,
+        call.participants.len()
+    ))
+}
+
+fn render_global_active_call_bar(call: &ActiveCallSnapshot, area: Rect, buf: &mut Buffer) {
+    let border_color = if call.local_deafened || call.local_muted {
+        Color::Yellow
+    } else {
+        Color::LightGreen
+    };
+
+    let meter = channels::format_vu_bar(call.local_audio_level, 8);
+    let meter_style = if call.local_muted {
+        Style::default().fg(Color::DarkGray)
+    } else if call.local_speaking {
+        Style::default()
+            .fg(Color::LightGreen)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::Cyan)
+    };
+
+    let mut spans = vec![
+        Span::styled(
+            " ● LIVE CALL ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::LightGreen)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            format!(
+                "{}{} ({} in call)",
+                call.channel_kind.icon(),
+                call.channel_name,
+                call.participants.len()
+            ),
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled(format!("[{meter}]"), meter_style),
+        Span::raw("  "),
+        Span::styled(
+            if call.local_muted {
+                " [Ctrl+U] 🔇 MUTED "
+            } else {
+                " [Ctrl+U] 🎙 MIC ON "
+            },
+            if call.local_muted {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            },
+        ),
+        Span::raw(" "),
+        Span::styled(
+            if call.local_deafened {
+                " [Ctrl+F] 🔕 DEAF "
+            } else {
+                " [Ctrl+F] 🔊 AUDIO "
+            },
+            if call.local_deafened {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::White).bg(Color::DarkGray)
+            },
+        ),
+    ];
+
+    if call.channel_kind.supports_video() {
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(
+            if call.local_video_enabled {
+                " [Ctrl+V] 📹 CAM ON "
+            } else {
+                " [Ctrl+V] 📹 CAM OFF "
+            },
+            if call.local_video_enabled {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::LightGreen)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+                    .fg(Color::White)
+                    .bg(Color::Red)
+                    .add_modifier(Modifier::BOLD)
+            },
+        ));
+    }
+
+    spans.push(Span::raw(" "));
+    spans.push(Span::styled(
+        " [Ctrl+X] ✕ DROP ",
+        Style::default()
+            .fg(Color::White)
+            .bg(Color::Red)
+            .add_modifier(Modifier::BOLD),
+    ));
+
+    Paragraph::new(Line::from(spans))
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Double)
+                .border_style(
+                    Style::default()
+                        .fg(border_color)
+                        .add_modifier(Modifier::BOLD),
+                ),
+        )
+        .render(area, buf);
+}
+
 impl Widget for &State {
     fn render(self, area: Rect, buf: &mut Buffer) {
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(3),
-                Constraint::Min(5),
-                Constraint::Length(2),
-            ])
-            .split(area);
+        let (nav_area, call_bar_area, content_area, footer_area) = if self.active_call.is_some() {
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(3),
+                    Constraint::Length(3),
+                    Constraint::Min(5),
+                    Constraint::Length(2),
+                ])
+                .split(area);
+            (chunks[0], Some(chunks[1]), chunks[2], chunks[3])
+        } else {
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(3),
+                    Constraint::Min(5),
+                    Constraint::Length(2),
+                ])
+                .split(area);
+            (chunks[0], None, chunks[1], chunks[2])
+        };
 
-        self.nav_bar.render(chunks[0], buf);
+        self.nav_bar.render(nav_area, buf);
+
+        if let (Some(call), Some(bar_area)) = (&self.active_call, call_bar_area) {
+            render_global_active_call_bar(call, bar_area, buf);
+        }
 
         match self.active_tab {
-            ActiveTab::Home => self.home.render(chunks[1], buf),
-            ActiveTab::DirectMessages => self.direct_messages.render(chunks[1], buf),
-            ActiveTab::Channels => self.channels.render(chunks[1], buf),
-            ActiveTab::Settings => self.settings.render(chunks[1], buf),
-            ActiveTab::Help => self.help.render(chunks[1], buf),
+            ActiveTab::Home => self.home.render(content_area, buf),
+            ActiveTab::DirectMessages => self.direct_messages.render(content_area, buf),
+            ActiveTab::Channels => self.channels.render(content_area, buf),
+            ActiveTab::Settings => self.settings.render(content_area, buf),
+            ActiveTab::Help => self.help.render(content_area, buf),
         }
 
         // Bottom 2-line status & keybind footer
@@ -308,7 +489,7 @@ impl Widget for &State {
                 Style::default().fg(Color::DarkGray),
             )),
         ];
-        Paragraph::new(footer_lines).render(chunks[2], buf);
+        Paragraph::new(footer_lines).render(footer_area, buf);
     }
 }
 
@@ -338,12 +519,36 @@ impl Handler for State {
             return event_sender.send(AppEvent::Quit);
         }
 
+        // Global call controls that work from ANYWHERE in the app (any tab, even while typing or in a modal!)
+        if let Some(call) = &self.active_call {
+            if key_event.modifiers == KeyModifiers::CONTROL {
+                match key_event.code {
+                    KeyCode::Char('u' | 'U') => return event_sender.send(AppEvent::ToggleMute),
+                    KeyCode::Char('f' | 'F') => return event_sender.send(AppEvent::ToggleDeafen),
+                    KeyCode::Char('v' | 'V') if call.channel_kind.supports_video() => {
+                        return event_sender.send(AppEvent::ToggleVideo);
+                    }
+                    KeyCode::Char('x' | 'X') => return event_sender.send(AppEvent::DropCall),
+                    _ => {}
+                }
+            }
+            // Quick single-key call controls work on ANY tab in Normal mode (not capturing text)
+            if !self.is_capturing_text() && key_event.modifiers.is_empty() {
+                match key_event.code {
+                    KeyCode::Char('u') => return event_sender.send(AppEvent::ToggleMute),
+                    KeyCode::Char('f') => return event_sender.send(AppEvent::ToggleDeafen),
+                    KeyCode::Char('v') if call.channel_kind.supports_video() => {
+                        return event_sender.send(AppEvent::ToggleVideo);
+                    }
+                    KeyCode::Char('x') => return event_sender.send(AppEvent::DropCall),
+                    _ => {}
+                }
+            }
+        }
+
         // Global tab switching (Shift+Left/Right, F1..F5, Alt+1..5) works even while typing
         // (unless a modal dialog is open)
-        let modal_open = matches!(
-            self.mode_and_hints().0,
-            "MODAL"
-        );
+        let modal_open = matches!(self.mode_and_hints().0, "MODAL");
         if !modal_open {
             if key_event.modifiers == KeyModifiers::SHIFT {
                 match key_event.code {
@@ -422,8 +627,7 @@ mod tests {
         assert_eq!(state.active_tab(), ActiveTab::DirectMessages);
 
         // 2. Press 'a' to open Add DM Contact modal, type UserId + Tab + Nickname + Enter.
-        let friend_uid =
-            UserId::from_root_keypair(&libp2p::identity::Keypair::generate_ed25519());
+        let friend_uid = UserId::from_root_keypair(&libp2p::identity::Keypair::generate_ed25519());
         state.handle_key(&mut tx, key(KeyCode::Char('a'))).unwrap();
         assert!(state.is_capturing_text());
         for c in friend_uid.as_str().chars() {
@@ -477,7 +681,10 @@ mod tests {
         }
         state.handle_key(&mut tx, key(KeyCode::Enter)).unwrap();
         match rx.try_recv().unwrap() {
-            Event::App(AppEvent::CreateChannel(name)) => assert_eq!(name, "rust"),
+            Event::App(AppEvent::CreateChannel { name, kind }) => {
+                assert_eq!(name, "rust");
+                assert_eq!(kind, streuen_storage::ChannelKind::Text);
+            }
             other => panic!("expected CreateChannel, got {other:?}"),
         }
 
@@ -543,5 +750,226 @@ mod tests {
                     .unwrap();
             }
         }
+    }
+
+    #[tokio::test]
+    async fn tui_voice_video_channel_call_and_media_settings_workflows() {
+        use streuen_storage::ChannelKind;
+
+        let mut chat_app =
+            ChatApp::with_storage("Cody".into(), "CLI".into(), Box::new(MemoryStorage::new()))
+                .unwrap();
+        let friend_uid = UserId::from_root_keypair(&libp2p::identity::Keypair::generate_ed25519());
+        chat_app
+            .add_manual_contact(friend_uid.clone(), "Alice".into(), vec![], None)
+            .unwrap();
+
+        let mut state = State::new(&chat_app);
+        let (mut tx, mut rx) = EventSender::new_test_channel();
+
+        // 1. Switch to Channels tab ('3'), open New Channel modal ('n'), type "standup",
+        //    press Tab + Right + Right to pick Video, then Enter.
+        state.handle_key(&mut tx, key(KeyCode::Char('3'))).unwrap();
+        state.handle_key(&mut tx, key(KeyCode::Char('n'))).unwrap();
+        for c in "standup".chars() {
+            state.handle_key(&mut tx, key(KeyCode::Char(c))).unwrap();
+        }
+        state.handle_key(&mut tx, key(KeyCode::Tab)).unwrap();
+        state.handle_key(&mut tx, key(KeyCode::Right)).unwrap(); // Voice
+        state.handle_key(&mut tx, key(KeyCode::Right)).unwrap(); // Video
+        state.handle_key(&mut tx, key(KeyCode::Enter)).unwrap();
+
+        match rx.try_recv().unwrap() {
+            Event::App(AppEvent::CreateChannel { name, kind }) => {
+                assert_eq!(name, "standup");
+                assert_eq!(kind, ChannelKind::Video);
+            }
+            other => panic!("expected Video CreateChannel, got {other:?}"),
+        }
+
+        // Apply video channel + voice channel and select video channel.
+        let (video_id, _) = chat_app
+            .create_channel_with_kind("standup".into(), ChannelKind::Video)
+            .unwrap();
+        let _ = chat_app
+            .create_channel_with_kind("lounge".into(), ChannelKind::Voice)
+            .unwrap();
+        state.sync_from_app(&chat_app, &[]);
+        state.select_channel(&video_id);
+
+        // 2. Invite Alice to the video channel ('i' -> Enter).
+        state.handle_key(&mut tx, key(KeyCode::Char('i'))).unwrap();
+        state.handle_key(&mut tx, key(KeyCode::Enter)).unwrap();
+        match rx.try_recv().unwrap() {
+            Event::App(AppEvent::InviteUserToChannel {
+                conversation_id,
+                invitee_user_id,
+                ..
+            }) => {
+                assert_eq!(conversation_id, video_id);
+                assert_eq!(invitee_user_id, friend_uid);
+            }
+            other => panic!("expected InviteUserToChannel, got {other:?}"),
+        }
+
+        // 3. Join call ('c'), verify AppEvent::JoinCall, apply to chat_app, then test Mute/Deafen/Video/Drop.
+        state.handle_key(&mut tx, key(KeyCode::Char('c'))).unwrap();
+        match rx.try_recv().unwrap() {
+            Event::App(AppEvent::JoinCall(cid)) => assert_eq!(cid, video_id),
+            other => panic!("expected JoinCall, got {other:?}"),
+        }
+
+        chat_app.join_call(video_id.clone()).unwrap();
+        let frame = streuen_chat::media::generate_test_pattern_frame(32, 24, 2, 55, true);
+        chat_app.push_external_video_frame(frame);
+        state.sync_from_app(&chat_app, &[]);
+
+        state.handle_key(&mut tx, key(KeyCode::Char('u'))).unwrap();
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Event::App(AppEvent::ToggleMute)
+        ));
+        state.handle_key(&mut tx, key(KeyCode::Char('f'))).unwrap();
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Event::App(AppEvent::ToggleDeafen)
+        ));
+        state.handle_key(&mut tx, key(KeyCode::Char('v'))).unwrap();
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Event::App(AppEvent::ToggleVideo)
+        ));
+        state.handle_key(&mut tx, key(KeyCode::Char('x'))).unwrap();
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Event::App(AppEvent::DropCall)
+        ));
+
+        // 3b. Verify global call controls work from ANY OTHER tab (Home, Direct Messages while typing, Help)!
+        state.handle_key(&mut tx, key(KeyCode::Char('1'))).unwrap();
+        assert_eq!(state.active_tab(), ActiveTab::Home);
+        state.handle_key(&mut tx, key(KeyCode::Char('u'))).unwrap();
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Event::App(AppEvent::ToggleMute)
+        ));
+        state.handle_key(&mut tx, key(KeyCode::Char('f'))).unwrap();
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Event::App(AppEvent::ToggleDeafen)
+        ));
+        state.handle_key(&mut tx, key(KeyCode::Char('v'))).unwrap();
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Event::App(AppEvent::ToggleVideo)
+        ));
+
+        // Switch to Direct Messages, enter Typing mode, and confirm Ctrl+U / Ctrl+F / Ctrl+V / Ctrl+X work even while typing!
+        state.handle_key(&mut tx, key(KeyCode::Char('2'))).unwrap();
+        assert_eq!(state.active_tab(), ActiveTab::DirectMessages);
+        state.handle_key(&mut tx, key(KeyCode::Enter)).unwrap();
+        assert!(state.is_capturing_text());
+        state
+            .handle_key(
+                &mut tx,
+                KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            )
+            .unwrap();
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Event::App(AppEvent::ToggleMute)
+        ));
+        state
+            .handle_key(
+                &mut tx,
+                KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+            )
+            .unwrap();
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Event::App(AppEvent::ToggleDeafen)
+        ));
+        state
+            .handle_key(
+                &mut tx,
+                KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL),
+            )
+            .unwrap();
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Event::App(AppEvent::ToggleVideo)
+        ));
+        state
+            .handle_key(
+                &mut tx,
+                KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+            )
+            .unwrap();
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Event::App(AppEvent::DropCall)
+        ));
+        state.handle_key(&mut tx, key(KeyCode::Esc)).unwrap();
+
+        // 4. Render active Video call + global LIVE CALL bar on every tab onto TestBackend!
+        for (w, h) in [(120, 35), (80, 24)] {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            for tab in [
+                ActiveTab::Home,
+                ActiveTab::DirectMessages,
+                ActiveTab::Channels,
+                ActiveTab::Settings,
+                ActiveTab::Help,
+            ] {
+                state.select_tab(tab);
+                terminal
+                    .draw(|f| f.render_widget(&state, f.area()))
+                    .unwrap();
+            }
+        }
+
+        // 5. Switch to Settings ('4'), press Tab -> Audio & Video Devices, adjust volume, refresh, mic test!
+        state.handle_key(&mut tx, key(KeyCode::Char('4'))).unwrap();
+        assert_eq!(state.active_tab(), ActiveTab::Settings);
+        state.handle_key(&mut tx, key(KeyCode::Tab)).unwrap();
+        // Move down to Input Volume row (row 1) and press Right (+5%).
+        state.handle_key(&mut tx, key(KeyCode::Char('j'))).unwrap();
+        state.handle_key(&mut tx, key(KeyCode::Right)).unwrap();
+        match rx.try_recv().unwrap() {
+            Event::App(AppEvent::UpdateMediaSettings(ms)) => {
+                assert_eq!(ms.input_volume, 105);
+            }
+            other => panic!("expected UpdateMediaSettings, got {other:?}"),
+        }
+        state.handle_key(&mut tx, key(KeyCode::Char('r'))).unwrap();
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Event::App(AppEvent::RefreshMediaDevices)
+        ));
+        state.handle_key(&mut tx, key(KeyCode::Char('t'))).unwrap();
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Event::App(AppEvent::ToggleMicTest)
+        ));
+        state.handle_key(&mut tx, key(KeyCode::Char('s'))).unwrap();
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Event::App(AppEvent::TestSpeaker)
+        ));
+        state.handle_key(&mut tx, key(KeyCode::Char('p'))).unwrap();
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Event::App(AppEvent::ToggleCameraTest)
+        ));
+
+        // Render Settings Audio & Video Devices panel cleanly!
+        for (w, h) in [(120, 35), (80, 24)] {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            terminal
+                .draw(|f| f.render_widget(&state, f.area()))
+                .unwrap();
+        }
+
+        chat_app.drop_call().unwrap();
     }
 }

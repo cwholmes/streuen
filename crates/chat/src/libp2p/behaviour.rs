@@ -13,7 +13,7 @@ use libp2p::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use libp2p::{mdns, upnp};
-use streuen_storage::{ConversationId, MailboxEnvelope, MessageBlock, UserId};
+use streuen_storage::{ChannelKind, ConversationId, MailboxEnvelope, MessageBlock, UserId};
 
 use std::{
     collections::VecDeque,
@@ -21,6 +21,7 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
+use crate::call::{CallSignalAction, EncryptedMediaKind};
 use crate::discovery::{ContactTicket, PairingTicket};
 use crate::libp2p::protocol::{SyncRequest, SyncResponse};
 
@@ -52,7 +53,7 @@ impl ChatBehaviour {
 
         let request_response = request_response::cbor::Behaviour::<SyncRequest, SyncResponse>::new(
             protocols,
-            request_response::Config::default(),
+            request_response::Config::default().with_max_concurrent_streams(256),
         );
 
         let kad = kad::Behaviour::new(local_peer_id, kad::store::MemoryStore::new(local_peer_id));
@@ -120,7 +121,17 @@ pub enum ToChat {
     SendChannelInvite {
         conversation_id: ConversationId,
         channel_name: String,
+        channel_kind: ChannelKind,
         invitee_user_id: UserId,
+    },
+    SendCallSignal {
+        conversation_id: ConversationId,
+        action: CallSignalAction,
+    },
+    SendMediaPacket {
+        conversation_id: ConversationId,
+        media_kind: EncryptedMediaKind,
+        payload: Vec<u8>,
     },
     SyncAllPeers,
     PublishPrivateDiscovery {
@@ -157,7 +168,17 @@ pub enum ChatToSwarm {
     SendChannelInvite {
         conversation_id: ConversationId,
         channel_name: String,
+        channel_kind: ChannelKind,
         invitee_user_id: UserId,
+    },
+    SendCallSignal {
+        conversation_id: ConversationId,
+        action: CallSignalAction,
+    },
+    SendMediaPacket {
+        conversation_id: ConversationId,
+        media_kind: EncryptedMediaKind,
+        payload: Vec<u8>,
     },
     SyncAllPeers,
     PublishPrivateDiscovery {
@@ -189,7 +210,7 @@ impl InnerChatBehavior {
         }
     }
 
-    pub fn send(&mut self, event: ToChat) {
+    pub fn send(&self, event: ToChat) {
         self.queue.lock().unwrap().push_back(event);
         let waker = self.waker.lock().unwrap().take();
         if let Some(waker) = waker {
@@ -278,11 +299,29 @@ impl NetworkBehaviour for InnerChatBehavior {
                 ToChat::SendChannelInvite {
                     conversation_id,
                     channel_name,
+                    channel_kind,
                     invitee_user_id,
                 } => ToSwarm::GenerateEvent(ChatToSwarm::SendChannelInvite {
                     conversation_id,
                     channel_name,
+                    channel_kind,
                     invitee_user_id,
+                }),
+                ToChat::SendCallSignal {
+                    conversation_id,
+                    action,
+                } => ToSwarm::GenerateEvent(ChatToSwarm::SendCallSignal {
+                    conversation_id,
+                    action,
+                }),
+                ToChat::SendMediaPacket {
+                    conversation_id,
+                    media_kind,
+                    payload,
+                } => ToSwarm::GenerateEvent(ChatToSwarm::SendMediaPacket {
+                    conversation_id,
+                    media_kind,
+                    payload,
                 }),
                 ToChat::SyncAllPeers => ToSwarm::GenerateEvent(ChatToSwarm::SyncAllPeers),
                 ToChat::PublishPrivateDiscovery {

@@ -2,10 +2,15 @@ mod messages;
 mod navigation;
 mod settings_menu;
 mod users_panel;
+pub mod web_media;
 mod window;
 
-use streuen_chat::{ContactTicket, PairingTicket, app};
-use streuen_storage::{ContactRecord, ConversationId, MessageBlock, UserId};
+use std::collections::BTreeMap;
+
+use streuen_chat::{ActiveCallSnapshot, ContactTicket, DeviceInventory, PairingTicket, app};
+use streuen_storage::{
+    ChannelInfo, ChannelKind, ContactRecord, ConversationId, MediaSettings, MessageBlock, UserId,
+};
 use yew::prelude::*;
 
 use crate::chat::messages::Message;
@@ -14,12 +19,16 @@ use crate::chat::settings_menu::SettingsMenu;
 use crate::chat::users_panel::UsersPanel;
 use crate::chat::window::ChatWindow;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SelectedTarget {
+    Channel(ConversationId),
+    DirectMessage(UserId),
+}
+
 pub enum ChatMsg {
-    SelectUser(String),
+    SelectTarget(SelectedTarget),
     Bootstrap(libp2p::Multiaddr),
     Connect(libp2p::PeerId),
-    AddUser(String),
-    RemoveUser(String),
     ToggleSettings,
     Receive(app::ToApp),
 }
@@ -33,18 +42,32 @@ pub struct ChatProps {
     pub pairing_ticket: Option<String>,
     pub status_message: Option<String>,
     pub contacts: Vec<ContactRecord>,
+    pub channels: Vec<ChannelInfo>,
+    pub call_counts: BTreeMap<ConversationId, usize>,
+    pub active_call: Option<ActiveCallSnapshot>,
+    pub media_settings: MediaSettings,
+    pub device_inventory: DeviceInventory,
     pub messages_by_conv: Vec<(ConversationId, Vec<MessageBlock>)>,
     pub swarm_dispatch_cb: Callback<app::ToChat>,
     pub register_app_cb: Callback<app::AppCallback>,
     pub add_contact_cb: Callback<ContactTicket>,
     pub redeem_pairing_cb: Callback<PairingTicket>,
     pub create_pairing_cb: Callback<()>,
+    pub create_channel_cb: Callback<(String, ChannelKind)>,
+    pub leave_channel_cb: Callback<ConversationId>,
+    pub invite_to_channel_cb: Callback<(ConversationId, String, UserId)>,
+    pub join_call_cb: Callback<ConversationId>,
+    pub drop_call_cb: Callback<()>,
+    pub toggle_mute_cb: Callback<()>,
+    pub toggle_deafen_cb: Callback<()>,
+    pub toggle_video_cb: Callback<()>,
+    pub update_media_settings_cb: Callback<MediaSettings>,
+    pub refresh_devices_cb: Callback<()>,
     pub send_message_cb: Callback<(ConversationId, String, Option<UserId>)>,
 }
 
 pub struct Chat {
-    extra_users: Vec<String>,
-    selected_user: String,
+    selected: SelectedTarget,
     settings_open: bool,
 }
 
@@ -59,41 +82,24 @@ impl Component for Chat {
             .emit(app::AppCallback::from(move |event| {
                 receive_app_event_cb.emit(event)
             }));
+        let initial = ctx
+            .props()
+            .channels
+            .first()
+            .map(|c| SelectedTarget::Channel(c.conversation_id.clone()))
+            .unwrap_or_else(|| SelectedTarget::Channel(ConversationId::channel("general")));
         Self {
-            extra_users: vec!["#general".to_string()],
-            selected_user: "#general".to_string(),
+            selected: initial,
             settings_open: false,
         }
     }
 
     fn update(&mut self, ctx: &Context<Self>, msg: Self::Message) -> bool {
         match msg {
-            ChatMsg::SelectUser(user) => {
-                self.selected_user = user;
+            ChatMsg::SelectTarget(target) => {
+                self.selected = target;
                 self.settings_open = false;
                 true
-            }
-            ChatMsg::AddUser(user) => {
-                if !self.extra_users.contains(&user) {
-                    self.extra_users.push(user.clone());
-                }
-                self.selected_user = user;
-                true
-            }
-            ChatMsg::RemoveUser(user) => {
-                if let Some(pos) = self.extra_users.iter().position(|u| u == &user) {
-                    self.extra_users.remove(pos);
-                    if self.selected_user == user {
-                        self.selected_user = self
-                            .extra_users
-                            .first()
-                            .cloned()
-                            .unwrap_or_else(|| "#general".to_string());
-                    }
-                    true
-                } else {
-                    false
-                }
             }
             ChatMsg::ToggleSettings => {
                 self.settings_open = !self.settings_open;
@@ -119,37 +125,54 @@ impl Component for Chat {
     }
 
     fn view(&self, ctx: &Context<Self>) -> Html {
-        let on_select_user = ctx.link().callback(ChatMsg::SelectUser);
-        let on_add_user = ctx.link().callback(ChatMsg::AddUser);
-        let on_remove_user = ctx.link().callback(ChatMsg::RemoveUser);
+        let on_select = ctx.link().callback(ChatMsg::SelectTarget);
         let on_toggle_settings = ctx.link().callback(|_| ChatMsg::ToggleSettings);
         let on_bootstrap = ctx.link().callback(ChatMsg::Bootstrap);
         let on_connect = ctx.link().callback(ChatMsg::Connect);
 
-        let mut users = self.extra_users.clone();
-        for c in &ctx.props().contacts {
-            if !users.contains(&c.nickname) {
-                users.push(c.nickname.clone());
+        let local_uid = ctx.props().user_id.clone();
+
+        let (selected_label, selected_channel, conv_id, recipient_user) = match &self.selected {
+            SelectedTarget::DirectMessage(uid) => {
+                let nick = ctx
+                    .props()
+                    .contacts
+                    .iter()
+                    .find(|c| &c.user_id == uid)
+                    .map(|c| format!("@{}", c.nickname))
+                    .unwrap_or_else(|| uid.short());
+                (
+                    nick,
+                    None,
+                    ConversationId::direct(&local_uid, uid),
+                    Some(uid.clone()),
+                )
             }
-        }
-
-        let matched_contact = ctx
-            .props()
-            .contacts
-            .iter()
-            .find(|c| c.nickname == self.selected_user);
-
-        let (conv_id, recipient_user) = if let Some(contact) = matched_contact {
-            (
-                ConversationId::direct(&ctx.props().user_id, &contact.user_id),
-                Some(contact.user_id.clone()),
-            )
-        } else {
-            let chan = self.selected_user.trim_start_matches('#');
-            (ConversationId::channel(chan), None)
+            SelectedTarget::Channel(cid) => {
+                let ch = ctx
+                    .props()
+                    .channels
+                    .iter()
+                    .find(|c| &c.conversation_id == cid)
+                    .cloned()
+                    .or_else(|| ctx.props().channels.first().cloned());
+                match ch {
+                    Some(info) => (
+                        format!("{}{}", info.kind.icon(), info.name),
+                        Some(info.clone()),
+                        info.conversation_id,
+                        None,
+                    ),
+                    None => (
+                        "#general".to_string(),
+                        None,
+                        ConversationId::channel("general"),
+                        None,
+                    ),
+                }
+            }
         };
 
-        let local_uid = ctx.props().user_id.clone();
         let blocks = ctx
             .props()
             .messages_by_conv
@@ -175,7 +198,7 @@ impl Component for Chat {
                 Some(Message {
                     text,
                     sender,
-                    recipient: self.selected_user.clone(),
+                    recipient: selected_label.clone(),
                 })
             })
             .collect();
@@ -189,18 +212,74 @@ impl Component for Chat {
             })
         };
 
+        let global_mute = {
+            let cb = ctx.props().toggle_mute_cb.clone();
+            Callback::from(move |_| cb.emit(()))
+        };
+        let global_deafen = {
+            let cb = ctx.props().toggle_deafen_cb.clone();
+            Callback::from(move |_| cb.emit(()))
+        };
+        let global_video = {
+            let cb = ctx.props().toggle_video_cb.clone();
+            Callback::from(move |_| cb.emit(()))
+        };
+        let global_drop = {
+            let cb = ctx.props().drop_call_cb.clone();
+            Callback::from(move |_| cb.emit(()))
+        };
+
         html! {
             <>
                 <div style="display: flex; flex-direction: column; height: 100vh; min-height: 0;">
                     <Navigation on_toggle_settings={on_toggle_settings.clone()} />
+                    {
+                        if let Some(call) = &ctx.props().active_call {
+                            html! {
+                                <div class="streuen-global-call-banner">
+                                    <div class="streuen-global-call-info">
+                                        <span class="streuen-live-pill">{ "● LIVE CALL" }</span>
+                                        <strong>{ format!("{}{} ({} in call) · 🔒 PQ-E2EE", call.channel_kind.icon(), call.channel_name, call.participants.len()) }</strong>
+                                    </div>
+                                    <div class="streuen-call-controls">
+                                        <button type="button" class={classes!("streuen-call-btn", if call.local_muted { Some("warn") } else { None })} onclick={global_mute}>
+                                            { if call.local_muted { "🔇 Unmute" } else { "🎙 Mute" } }
+                                        </button>
+                                        <button type="button" class={classes!("streuen-call-btn", if call.local_deafened { Some("warn") } else { None })} onclick={global_deafen}>
+                                            { if call.local_deafened { "🔕 Undeafen" } else { "🔊 Deafen" } }
+                                        </button>
+                                        {
+                                            if call.channel_kind.supports_video() {
+                                                html! {
+                                                    <button type="button" class={classes!("streuen-call-btn", if call.local_video_enabled { Some("primary") } else { Some("danger") })} onclick={global_video}>
+                                                        { if call.local_video_enabled { "📹 Cam On" } else { "📹 Cam Off" } }
+                                                    </button>
+                                                }
+                                            } else {
+                                                html! {}
+                                            }
+                                        }
+                                        <button type="button" class="streuen-call-btn danger" onclick={global_drop}>
+                                            { "✕ Drop Call" }
+                                        </button>
+                                    </div>
+                                </div>
+                            }
+                        } else {
+                            html! {}
+                        }
+                    }
                     <div style="display: flex; flex: 1; min-height: 0;">
-                        <div style="width: 220px; min-width: 220px; border-right: 1px solid #23272a;">
+                        <div style="width: 260px; min-width: 240px; border-right: 1px solid #23272a;">
                             <UsersPanel
-                                users={users}
-                                selected_user={self.selected_user.clone()}
-                                on_select_user={on_select_user}
-                                on_add_user={on_add_user}
-                                on_remove_user={on_remove_user}
+                                channels={ctx.props().channels.clone()}
+                                contacts={ctx.props().contacts.clone()}
+                                call_counts={ctx.props().call_counts.clone()}
+                                active_call={ctx.props().active_call.clone()}
+                                selected={self.selected.clone()}
+                                on_select={on_select}
+                                on_create_channel={ctx.props().create_channel_cb.clone()}
+                                on_leave_channel={ctx.props().leave_channel_cb.clone()}
                             />
                         </div>
                         <div style="flex: 1; display: flex; justify-content: center; align-items: stretch; min-width: 0;">
@@ -214,20 +293,33 @@ impl Component for Chat {
                                             contact_ticket={ctx.props().contact_ticket.clone()}
                                             pairing_ticket={ctx.props().pairing_ticket.clone()}
                                             status_message={ctx.props().status_message.clone()}
+                                            media_settings={ctx.props().media_settings.clone()}
+                                            device_inventory={ctx.props().device_inventory.clone()}
                                             on_close={on_toggle_settings}
                                             bootstrap={on_bootstrap}
                                             connect={on_connect}
                                             add_contact={ctx.props().add_contact_cb.clone()}
                                             redeem_pairing={ctx.props().redeem_pairing_cb.clone()}
                                             create_pairing={ctx.props().create_pairing_cb.clone()}
+                                            update_media_settings={ctx.props().update_media_settings_cb.clone()}
+                                            refresh_devices={ctx.props().refresh_devices_cb.clone()}
                                         />
                                     }
                                 } else {
                                     html! {
                                         <ChatWindow
-                                            selected_user={self.selected_user.clone()}
+                                            selected_label={selected_label}
+                                            selected_channel={selected_channel}
+                                            contacts={ctx.props().contacts.clone()}
+                                            active_call={ctx.props().active_call.clone()}
                                             messages={rendered_messages}
                                             on_send={on_send}
+                                            on_invite_user={ctx.props().invite_to_channel_cb.clone()}
+                                            on_join_call={ctx.props().join_call_cb.clone()}
+                                            on_drop_call={ctx.props().drop_call_cb.clone()}
+                                            on_toggle_mute={ctx.props().toggle_mute_cb.clone()}
+                                            on_toggle_deafen={ctx.props().toggle_deafen_cb.clone()}
+                                            on_toggle_video={ctx.props().toggle_video_cb.clone()}
                                         />
                                     }
                                 }

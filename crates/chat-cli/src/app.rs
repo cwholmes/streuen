@@ -81,7 +81,10 @@ impl App {
             match event {
                 Event::Tick => {
                     let swarm_events = self.chat_app.drain_events();
-                    if !swarm_events.is_empty() {
+                    let live_media_active = self.chat_app.active_call().is_some()
+                        || self.chat_app.mic_test_status().0
+                        || self.chat_app.camera_test_status().0;
+                    if !swarm_events.is_empty() || live_media_active {
                         self.ui_state.sync_from_app(&self.chat_app, &swarm_events);
                     }
                 }
@@ -289,18 +292,24 @@ impl App {
                 }
                 Err(e) => self.ui_state.set_status(format!("Remove failed: {e}")),
             },
-            AppEvent::CreateChannel(name) => match self.chat_app.create_channel(name.clone()) {
-                Ok((conv_id, _)) => {
-                    self.ui_state.sync_from_app(&self.chat_app, &[]);
-                    self.ui_state.select_channel(&conv_id);
-                    self.ui_state.select_tab(ActiveTab::Channels);
-                    let clean = name.trim().trim_start_matches('#');
-                    self.ui_state.set_status(format!("Created channel #{clean}"));
+            AppEvent::CreateChannel { name, kind } => {
+                match self.chat_app.create_channel_with_kind(name.clone(), kind) {
+                    Ok((conv_id, _)) => {
+                        self.ui_state.sync_from_app(&self.chat_app, &[]);
+                        self.ui_state.select_channel(&conv_id);
+                        self.ui_state.select_tab(ActiveTab::Channels);
+                        let clean = name.trim().trim_start_matches('#');
+                        self.ui_state.set_status(format!(
+                            "Created {} channel {}{clean}",
+                            kind.label().to_lowercase(),
+                            kind.icon()
+                        ));
+                    }
+                    Err(e) => self
+                        .ui_state
+                        .set_status(format!("Create channel failed: {e}")),
                 }
-                Err(e) => self
-                    .ui_state
-                    .set_status(format!("Create channel failed: {e}")),
-            },
+            }
             AppEvent::LeaveChannel(conv_id) => match self.chat_app.leave_channel(conv_id) {
                 Ok(_) => {
                     self.ui_state.sync_from_app(&self.chat_app, &[]);
@@ -310,6 +319,113 @@ impl App {
                     .ui_state
                     .set_status(format!("Leave channel failed: {e}")),
             },
+            AppEvent::JoinCall(conv_id) => match self.chat_app.join_call(conv_id) {
+                Ok(snap) => {
+                    self.ui_state.sync_from_app(&self.chat_app, &[]);
+                    self.ui_state.set_status(format!(
+                        "Joined {} call: {} ({})",
+                        snap.channel_kind.label().to_lowercase(),
+                        snap.channel_name,
+                        snap.audio_engine_status
+                    ));
+                }
+                Err(e) => self.ui_state.set_status(format!("Join call failed: {e}")),
+            },
+            AppEvent::DropCall => match self.chat_app.drop_call() {
+                Ok(_) => {
+                    self.ui_state.sync_from_app(&self.chat_app, &[]);
+                    self.ui_state.set_status("Dropped from call".to_string());
+                }
+                Err(e) => self.ui_state.set_status(format!("Drop call failed: {e}")),
+            },
+            AppEvent::ToggleMute => match self.chat_app.toggle_mute() {
+                Ok(muted) => {
+                    self.ui_state.sync_from_app(&self.chat_app, &[]);
+                    self.ui_state.set_status(if muted {
+                        "Microphone muted".to_string()
+                    } else {
+                        "Microphone unmuted".to_string()
+                    });
+                }
+                Err(e) => self.ui_state.set_status(format!("Mute toggle failed: {e}")),
+            },
+            AppEvent::ToggleDeafen => match self.chat_app.toggle_deafen() {
+                Ok(deafened) => {
+                    self.ui_state.sync_from_app(&self.chat_app, &[]);
+                    self.ui_state.set_status(if deafened {
+                        "Audio output deafened".to_string()
+                    } else {
+                        "Audio output enabled".to_string()
+                    });
+                }
+                Err(e) => self
+                    .ui_state
+                    .set_status(format!("Deafen toggle failed: {e}")),
+            },
+            AppEvent::ToggleVideo => match self.chat_app.toggle_video() {
+                Ok(enabled) => {
+                    self.ui_state.sync_from_app(&self.chat_app, &[]);
+                    self.ui_state.set_status(if enabled {
+                        "Camera enabled".to_string()
+                    } else {
+                        "Camera disabled".to_string()
+                    });
+                }
+                Err(e) => self
+                    .ui_state
+                    .set_status(format!("Video toggle failed: {e}")),
+            },
+            AppEvent::UpdateMediaSettings(settings) => {
+                match self.chat_app.update_media_settings(settings) {
+                    Ok(_) => {
+                        self.ui_state.sync_from_app(&self.chat_app, &[]);
+                        self.ui_state
+                            .set_status("Updated audio/video device settings".to_string());
+                    }
+                    Err(e) => self
+                        .ui_state
+                        .set_status(format!("Media settings error: {e}")),
+                }
+            }
+            AppEvent::RefreshMediaDevices => {
+                let inventory = self.chat_app.enumerate_media_devices();
+                let summary = format!(
+                    "Found {} mic(s), {} speaker(s), {} camera(s)",
+                    inventory.audio_inputs.len(),
+                    inventory.audio_outputs.len(),
+                    inventory.video_inputs.len()
+                );
+                self.ui_state.refresh_media_devices(inventory);
+                self.ui_state.set_status(summary);
+            }
+            AppEvent::ToggleMicTest => {
+                if self.chat_app.mic_test_status().0 {
+                    self.chat_app.stop_mic_test();
+                    self.ui_state.sync_from_app(&self.chat_app, &[]);
+                    self.ui_state.set_status("Stopped microphone test".to_string());
+                } else {
+                    self.chat_app.start_mic_test();
+                    self.ui_state.sync_from_app(&self.chat_app, &[]);
+                    let (_, _, _, label) = self.chat_app.mic_test_status();
+                    self.ui_state.set_status(label);
+                }
+            }
+            AppEvent::TestSpeaker => match self.chat_app.test_speaker() {
+                Ok(msg) => self.ui_state.set_status(msg),
+                Err(e) => self.ui_state.set_status(format!("Speaker test failed: {e}")),
+            },
+            AppEvent::ToggleCameraTest => {
+                if self.chat_app.camera_test_status().0 {
+                    self.chat_app.stop_camera_test();
+                    self.ui_state.sync_from_app(&self.chat_app, &[]);
+                    self.ui_state.set_status("Stopped camera preview".to_string());
+                } else {
+                    self.chat_app.start_camera_test();
+                    self.ui_state.sync_from_app(&self.chat_app, &[]);
+                    let (_, _, label) = self.chat_app.camera_test_status();
+                    self.ui_state.set_status(label);
+                }
+            }
             AppEvent::InviteUserToChannel {
                 conversation_id,
                 channel_name,

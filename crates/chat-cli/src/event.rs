@@ -2,7 +2,7 @@ use color_eyre::eyre::{Context, OptionExt};
 use futures::{FutureExt, StreamExt};
 use ratatui::crossterm::event::Event as CrosstermEvent;
 use std::time::Duration;
-use streuen_storage::{ConversationId, UserId};
+use streuen_storage::{ChannelKind, ConversationId, MediaSettings, UserId};
 use tokio::sync::mpsc;
 
 /// The frequency at which tick events are emitted.
@@ -38,7 +38,10 @@ pub enum AppEvent {
         nickname: String,
     },
     RemoveContact(UserId),
-    CreateChannel(String),
+    CreateChannel {
+        name: String,
+        kind: ChannelKind,
+    },
     LeaveChannel(ConversationId),
     InviteUserToChannel {
         conversation_id: ConversationId,
@@ -46,6 +49,16 @@ pub enum AppEvent {
         invitee_user_id: UserId,
         invitee_nickname: String,
     },
+    JoinCall(ConversationId),
+    DropCall,
+    ToggleMute,
+    ToggleDeafen,
+    ToggleVideo,
+    UpdateMediaSettings(MediaSettings),
+    RefreshMediaDevices,
+    ToggleMicTest,
+    TestSpeaker,
+    ToggleCameraTest,
     SetDisplayName(String),
     SendMessage {
         conversation_id: ConversationId,

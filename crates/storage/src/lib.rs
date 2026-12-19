@@ -5,6 +5,7 @@ pub mod error;
 pub mod hash;
 pub mod identity;
 pub mod mailbox;
+pub mod media;
 pub mod store;
 
 pub use account_state::{
@@ -21,6 +22,10 @@ pub use error::StorageError;
 pub use hash::ContentHash;
 pub use identity::{AuthorizedDevice, IdentityAction, IdentityChain, IdentityEntry, UserId};
 pub use mailbox::{MailboxEnvelope, MailboxStore};
+pub use media::{
+    ChannelInfo, ChannelKind, MediaSettings, SUPPORTED_SAMPLE_RATES, SUPPORTED_VIDEO_BITRATES_KBPS,
+    SUPPORTED_VIDEO_FPS, VideoResolution,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use store::FileStorage;
 pub use store::{LocalNodeState, LocalStore, MemoryStorage, StorageBackend};
@@ -620,5 +625,95 @@ mod tests {
         assert_eq!(msgs[1].text_body(), Some("Post-upgrade PQ message"));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn voice_video_channel_creation_invites_media_settings_and_frame_crypto() {
+        let mut alice = LocalStore::load_or_init(
+            "Alice".into(),
+            "Laptop".into(),
+            Box::new(MemoryStorage::new()),
+        )
+        .unwrap();
+        let mut bob = LocalStore::load_or_init(
+            "Bob".into(),
+            "Desktop".into(),
+            Box::new(MemoryStorage::new()),
+        )
+        .unwrap();
+
+        let (voice_id, _) = alice
+            .create_channel_with_kind("lounge".into(), ChannelKind::Voice)
+            .unwrap();
+        let (video_id, _) = alice
+            .create_channel_with_kind("standup".into(), ChannelKind::Video)
+            .unwrap();
+
+        assert!(voice_id.is_channel());
+        assert_eq!(voice_id.channel_kind(), Some(ChannelKind::Voice));
+        assert_eq!(alice.channel_kind(&voice_id), ChannelKind::Voice);
+        assert_eq!(video_id.channel_kind(), Some(ChannelKind::Video));
+        assert_eq!(alice.channel_kind(&video_id), ChannelKind::Video);
+
+        // Invite Bob to the video channel and verify kind + PQ keys transfer cleanly.
+        alice
+            .invite_to_channel(&video_id, "standup".into(), bob.user_id().clone())
+            .unwrap();
+        let wrapped = alice
+            .wrap_conversation_key_for_kem(&video_id, bob.device_hybrid_kem_public_key())
+            .unwrap()
+            .unwrap();
+        let blocks: Vec<MessageBlock> = alice
+            .conversation(&video_id)
+            .unwrap()
+            .ordered_blocks()
+            .into_iter()
+            .cloned()
+            .collect();
+        bob.accept_channel_invite_with_kind(
+            video_id.clone(),
+            "standup".into(),
+            Some(ChannelKind::Video),
+            alice.identity_chain().clone(),
+            vec![wrapped],
+            blocks,
+            vec![alice.identity_chain().clone()],
+        )
+        .unwrap();
+        assert_eq!(bob.channel_kind(&video_id), ChannelKind::Video);
+        assert!(bob
+            .channels_with_kind()
+            .iter()
+            .any(|c| c.conversation_id == video_id && c.kind == ChannelKind::Video));
+
+        // Verify E2EE media frame encryption/decryption and AAD binding.
+        let aad = b"streuen-media-v1|video:standup|seq-1";
+        let frame_bytes = vec![12u8, 34, 56, 78, 90];
+        let (_epoch, key_id, nonce, salt, ciphertext) = alice
+            .encrypt_media_frame(&video_id, &frame_bytes, aad)
+            .unwrap();
+        assert_ne!(ciphertext, frame_bytes);
+        let decrypted = bob
+            .decrypt_media_frame(&video_id, &key_id, &nonce, &salt, &ciphertext, aad)
+            .unwrap();
+        assert_eq!(decrypted, frame_bytes);
+        assert!(bob
+            .decrypt_media_frame(&video_id, &key_id, &nonce, &salt, &ciphertext, b"tampered-aad")
+            .is_err());
+
+        // Verify MediaSettings sanitization and update.
+        let mut settings = MediaSettings::default();
+        settings.input_device = Some("Studio Mic".into());
+        settings.output_device = Some("Studio Monitors".into());
+        settings.video_device = Some("FaceTime HD".into());
+        settings.input_volume = 250; // clamped to 200
+        settings.vad_threshold_db = -90; // clamped to -60
+        settings.video_resolution = VideoResolution::Hd640x360;
+        settings.video_fps = 24;
+        let saved = alice.update_media_settings(settings).unwrap();
+        assert_eq!(saved.input_volume, 200);
+        assert_eq!(saved.vad_threshold_db, -60);
+        assert_eq!(alice.media_settings().input_device.as_deref(), Some("Studio Mic"));
+        assert_eq!(alice.media_settings().video_resolution, VideoResolution::Hd640x360);
     }
 }

@@ -1,9 +1,13 @@
 pub mod app;
+pub mod call;
 pub mod discovery;
 mod libp2p;
+pub mod media;
 
 pub use app::ChatApp;
+pub use call::{ActiveCallSnapshot, CallParticipant, CallSignalAction, EncryptedMediaKind, VideoFrame};
 pub use discovery::{ContactTicket, PairingTicket};
+pub use media::{DeviceInventory, MediaDeviceInfo, MediaDeviceKind};
 pub use streuen_storage as storage;
 
 #[cfg(test)]
@@ -490,5 +494,250 @@ mod tests {
         }
         assert!(desktop_got_reply, "Bob's Desktop must decrypt Phone's reply");
         assert!(alice_got_reply, "Alice must decrypt Phone's reply");
+    }
+
+    #[test]
+    fn mulaw_codec_dsp_audio_mixer_and_video_pattern_roundtrip() {
+        use crate::media::{
+            AudioCaptureDsp, AudioMixer, decode_mulaw_f32, encode_mulaw_f32,
+            generate_test_pattern_frame, mirror_video_frame,
+        };
+        use streuen_storage::MediaSettings;
+
+        // 1. G.711 μ-law roundtrip preserves sine wave shape cleanly.
+        let sine: Vec<f32> = (0..320)
+            .map(|i| (i as f32 * 0.2).sin() * 0.4)
+            .collect();
+        let encoded = encode_mulaw_f32(&sine);
+        assert_eq!(encoded.len(), sine.len());
+        let decoded = decode_mulaw_f32(&encoded);
+        assert_eq!(decoded.len(), sine.len());
+        for (a, b) in sine.iter().zip(decoded.iter()) {
+            assert!((a - b).abs() < 0.04, "mulaw drift too large: {a} vs {b}");
+        }
+
+        // 2. DSP respects mute, VAD, and gain.
+        let mut dsp = AudioCaptureDsp::new();
+        let settings = MediaSettings::default();
+        let muted = dsp.process_frame(&sine, &settings, true, 0.0);
+        assert!(!muted.transmit);
+        assert_eq!(muted.level, 0);
+
+        let loud = dsp.process_frame(&sine, &settings, false, 0.0);
+        assert!(loud.transmit);
+        assert!(loud.speaking);
+        assert!(loud.level > 20);
+        assert_eq!(loud.mulaw_bytes.len(), sine.len());
+
+        // 3. Multi-peer AudioMixer mixes audio and respects deafen.
+        let peer_a = ::libp2p::identity::Keypair::generate_ed25519()
+            .public()
+            .to_peer_id();
+        let mut mixer = AudioMixer::new(16_000);
+        mixer.push_peer_audio(peer_a, &decoded, 16_000);
+        let mut out = vec![0.0f32; 320];
+        mixer.mix_into_interleaved(&mut out, 1, 100, false);
+        assert!(out.iter().any(|s| s.abs() > 0.05));
+
+        mixer.push_peer_audio(peer_a, &decoded, 16_000);
+        let mut deaf_out = vec![1.0f32; 320];
+        mixer.mix_into_interleaved(&mut deaf_out, 1, 100, true);
+        assert!(deaf_out.iter().all(|&s| s == 0.0));
+
+        // 4. Test pattern RGB24 frame & mirror check.
+        let mut frame = generate_test_pattern_frame(32, 24, 5, 60, false);
+        assert!(frame.is_valid());
+        let top_left = frame.pixel(0, 0);
+        mirror_video_frame(&mut frame);
+        assert_eq!(frame.pixel(31, 0), top_left);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn end_to_end_voice_video_channel_invite_join_e2ee_media_and_drop() {
+        use std::time::Duration;
+        use streuen_storage::ChannelKind;
+
+        async fn wait_for_listen_addr(app: &mut ChatApp) -> Multiaddr {
+            for _ in 0..100 {
+                for ev in app.drain_events() {
+                    if let ToApp::ListeningOn(addr) = ev {
+                        return addr;
+                    }
+                }
+                if let Some(addr) = app.listen_addrs().first().cloned() {
+                    return addr;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            panic!("timed out waiting for listen address");
+        }
+
+        let mut alice =
+            ChatApp::with_storage("Alice".into(), "Laptop".into(), Box::new(MemoryStorage::new()))
+                .unwrap();
+        let mut bob =
+            ChatApp::with_storage("Bob".into(), "Desktop".into(), Box::new(MemoryStorage::new()))
+                .unwrap();
+
+        alice.chat_dispatch(ToChat::ListenOn("/ip4/127.0.0.1/tcp/0".parse().unwrap()));
+        bob.chat_dispatch(ToChat::ListenOn("/ip4/127.0.0.1/tcp/0".parse().unwrap()));
+        let _ = wait_for_listen_addr(&mut alice).await;
+        let _ = wait_for_listen_addr(&mut bob).await;
+
+        // 1. Connect Alice & Bob via ContactTicket.
+        let bob_ticket = bob.create_contact_ticket().unwrap();
+        alice.add_contact_ticket(bob_ticket).unwrap();
+        let alice_uid = alice.user_id();
+        let bob_uid = bob.user_id();
+
+        let mut synced = false;
+        for _ in 0..120 {
+            let _ = alice.drain_events();
+            let _ = bob.drain_events();
+            if alice.known_identity(&bob_uid).is_some() && bob.known_identity(&alice_uid).is_some() {
+                synced = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(synced, "Alice and Bob should exchange identities");
+
+        // 2. Alice creates a Video channel and invites Bob (just like text channels).
+        let (video_id, _) = alice
+            .create_channel_with_kind("standup".into(), ChannelKind::Video)
+            .unwrap();
+        alice
+            .invite_user_to_channel(video_id.clone(), "standup".into(), bob_uid.clone())
+            .unwrap();
+
+        let mut bob_got_video_invite = false;
+        for _ in 0..120 {
+            let _ = alice.drain_events();
+            for ev in bob.drain_events() {
+                if let ToApp::ChannelInvited {
+                    conversation_id,
+                    channel_name,
+                    channel_kind,
+                    ..
+                } = ev
+                {
+                    if conversation_id == video_id
+                        && channel_name == "standup"
+                        && channel_kind == ChannelKind::Video
+                    {
+                        bob_got_video_invite = true;
+                    }
+                }
+            }
+            if bob_got_video_invite {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            bob_got_video_invite,
+            "Bob should receive Video channel invite with ChannelKind::Video"
+        );
+        assert_eq!(bob.channel_kind(&video_id), ChannelKind::Video);
+
+        // 3. Both Alice and Bob join the video call.
+        alice.join_call(video_id.clone()).unwrap();
+        bob.join_call(video_id.clone()).unwrap();
+
+        let mut both_in_call = false;
+        for _ in 0..120 {
+            let _ = alice.drain_events();
+            let _ = bob.drain_events();
+            let a_count = alice.call_participants_for(&video_id).len();
+            let b_count = bob.call_participants_for(&video_id).len();
+            if a_count == 2 && b_count == 2 {
+                both_in_call = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(both_in_call, "Both Alice and Bob should see 2 participants in call");
+
+        // 4. Alice pushes an E2EE audio packet & E2EE video frame -> Bob decrypts & receives both!
+        let test_audio = crate::media::encode_mulaw_f32(&vec![0.25f32; 160]);
+        let test_frame = crate::media::generate_test_pattern_frame(16, 12, 1, 50, false);
+        alice.push_external_audio_frame(test_audio.clone(), 16_000, true, 75);
+        alice.push_external_video_frame(test_frame.clone());
+
+        let mut bob_got_audio = false;
+        let mut bob_got_video = false;
+        for _ in 0..120 {
+            let _ = alice.drain_events();
+            for ev in bob.drain_events() {
+                if let ToApp::AudioFrameReceived {
+                    conversation_id,
+                    sender_user_id,
+                    mulaw_bytes,
+                    ..
+                } = ev
+                {
+                    if conversation_id == video_id
+                        && sender_user_id == alice_uid
+                        && mulaw_bytes == test_audio
+                    {
+                        bob_got_audio = true;
+                    }
+                }
+            }
+            if let Some(snap) = bob.active_call() {
+                if snap.remote_video_frames.contains_key(&alice_uid) {
+                    bob_got_video = true;
+                }
+            }
+            if bob_got_audio && bob_got_video {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(bob_got_audio, "Bob must decrypt Alice's E2EE audio packet");
+        assert!(bob_got_video, "Bob must decrypt Alice's E2EE video frame");
+
+        // 5. Alice toggles mute -> Bob sees Alice muted.
+        assert!(alice.toggle_mute().unwrap());
+        let mut bob_saw_muted = false;
+        for _ in 0..120 {
+            let _ = alice.drain_events();
+            let _ = bob.drain_events();
+            if bob
+                .call_participants_for(&video_id)
+                .iter()
+                .any(|p| p.user_id == alice_uid && p.muted)
+            {
+                bob_saw_muted = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(bob_saw_muted, "Bob should observe Alice's mute state update");
+
+        // 6. Bob drops from the call -> Bob leaves the call but keeps channel membership,
+        //    and Alice's call roster returns to 1 participant!
+        bob.drop_call().unwrap();
+        assert!(bob.active_call().is_none());
+        assert!(bob
+            .channels_with_info()
+            .iter()
+            .any(|c| c.conversation_id == video_id));
+
+        let mut alice_saw_drop = false;
+        for _ in 0..120 {
+            let _ = alice.drain_events();
+            let _ = bob.drain_events();
+            if alice.call_participants_for(&video_id).len() == 1 {
+                alice_saw_drop = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(alice_saw_drop, "Alice's roster should reflect Bob dropping from the call");
+
+        alice.drop_call().unwrap();
+        assert!(alice.active_call().is_none());
     }
 }

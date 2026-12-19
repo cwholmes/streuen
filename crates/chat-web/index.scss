@@ -304,4 +304,204 @@ li.user-list-item:hover .user-list-item-remove {
   word-break: break-word;
   font-size: 1em;
   box-shadow: 0 1px 4px rgba(0,0,0,0.08);
+  border: none;
+  cursor: pointer;
+}
+
+.call-count-badge {
+  color: #43b581;
+  font-size: 0.85em;
+  font-weight: 700;
+}
+
+li.user-list-item.in-call {
+  border-left: 3px solid #43b581;
+}
+
+.streuen-create-channel-form {
+  padding: 0.5rem;
+  align-items: center;
+}
+
+.streuen-channel-kind-select {
+  background: #23272a;
+  color: #fff;
+  border: 1px solid #40444b;
+  border-radius: 0.4rem;
+  padding: 0.4rem;
+  font-size: 0.85rem;
+}
+
+.streuen-invite-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.streuen-call-panel {
+  background: #202225;
+  border-bottom: 1px solid #2c2f33;
+  padding: 0.85rem 1.25rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+.streuen-call-panel.compact {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  background: #1e2d24;
+}
+
+.streuen-call-panel-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.streuen-call-controls {
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.streuen-call-btn {
+  background: #36393f;
+  color: #fff;
+  border: none;
+  border-radius: 0.45rem;
+  padding: 0.45rem 0.85rem;
+  font-size: 0.85rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.streuen-call-btn.primary {
+  background: #43b581;
+}
+
+.streuen-call-btn.danger {
+  background: #f04747;
+}
+
+.streuen-call-btn.warn {
+  background: #faa61a;
+  color: #111;
+}
+
+.streuen-global-call-banner {
+  background: linear-gradient(90deg, #123824 0%, #1d4d32 100%);
+  border-bottom: 2px solid #43b581;
+  color: #fff;
+  padding: 0.55rem 1.25rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  flex-wrap: wrap;
+}
+
+.streuen-global-call-info {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.streuen-live-pill {
+  background: #43b581;
+  color: #0b1912;
+  font-weight: 800;
+  font-size: 0.78rem;
+  letter-spacing: 0.05em;
+  padding: 0.2rem 0.55rem;
+  border-radius: 999px;
+  animation: streuen-pulse 1.8s infinite;
+}
+
+@keyframes streuen-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.65; }
+}
+
+.streuen-call-participants {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.streuen-participant-chip {
+  background: #2f3136;
+  color: #dcddde;
+  padding: 0.25rem 0.65rem;
+  border-radius: 999px;
+  font-size: 0.85rem;
+}
+
+.streuen-participant-chip.speaking {
+  border: 1px solid #43b581;
+  color: #43b581;
+}
+
+.streuen-video-stage {
+  display: flex;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.streuen-video-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.25rem;
+  background: #18191c;
+  padding: 0.5rem;
+  border-radius: 0.5rem;
+  font-size: 0.8rem;
+}
+
+.streuen-video-canvas {
+  width: 192px;
+  height: 144px;
+  image-rendering: pixelated;
+  border-radius: 0.35rem;
+  background: #000;
+}
+
+.streuen-settings-section {
+  padding: 0.85rem 1.25rem;
+  border-bottom: 1px solid #2c2f33;
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+.streuen-settings-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.streuen-media-grid {
+  display: grid;
+  grid-template-columns: 200px 1fr;
+  gap: 0.5rem 1rem;
+  align-items: center;
+}
+
+.streuen-media-grid select {
+  background: #23272a;
+  color: #fff;
+  border: 1px solid #40444b;
+  border-radius: 0.4rem;
+  padding: 0.4rem;
+}
+
+.streuen-media-toggles {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: 0.5rem;
+  padding-top: 0.5rem;
 }

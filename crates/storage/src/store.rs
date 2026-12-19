@@ -18,7 +18,9 @@ use crate::crypto::{
 };
 use crate::dag::{ConversationId, ConversationLog, MessageBlock, MessagePayload};
 use crate::error::StorageError;
+use crate::hash::ContentHash;
 use crate::identity::{IdentityChain, UserId};
+use crate::media::{ChannelInfo, ChannelKind, MediaSettings};
 use crate::now_ms;
 
 /// Full persisted snapshot of a Streuen node's local identity (classical + PQ keys),
@@ -43,6 +45,8 @@ pub struct LocalNodeState {
     pub conversation_keys: BTreeMap<ConversationId, ConversationKeyRing>,
     pub conversations: BTreeMap<ConversationId, ConversationLog>,
     pub account_state: AccountStateLog,
+    #[serde(default)]
+    pub media_settings: MediaSettings,
 }
 
 /// Pluggable persistence backend (`FileStorage` on native, `MemoryStorage` in tests/WASM).
@@ -336,6 +340,7 @@ impl LocalStore {
             conversation_keys: BTreeMap::new(),
             conversations: BTreeMap::new(),
             account_state,
+            media_settings: MediaSettings::default(),
         };
 
         backend.save(&state)?;
@@ -387,6 +392,52 @@ impl LocalStore {
 
     pub fn device_name(&self) -> &str {
         &self.state.device_name
+    }
+
+    pub fn media_settings(&self) -> &MediaSettings {
+        &self.state.media_settings
+    }
+
+    pub fn update_media_settings(
+        &mut self,
+        mut settings: MediaSettings,
+    ) -> Result<MediaSettings, StorageError> {
+        settings.sanitize();
+        self.state.media_settings = settings.clone();
+        self.save()?;
+        Ok(settings)
+    }
+
+    /// Encrypt a real-time audio or video frame under the conversation's active post-quantum
+    /// `ConversationKey` using AES-256-GCM + HKDF-SHA512 with bound `aad`.
+    pub fn encrypt_media_frame(
+        &mut self,
+        conversation_id: &ConversationId,
+        plaintext: &[u8],
+        aad: &[u8],
+    ) -> Result<(u64, ContentHash, [u8; 12], [u8; 16], Vec<u8>), StorageError> {
+        let key = self.ensure_conversation_key(conversation_id)?;
+        let (nonce, salt, ciphertext) = key.encrypt_with_aad(plaintext, aad)?;
+        Ok((key.epoch, key.key_id, nonce, salt, ciphertext))
+    }
+
+    /// Decrypt an inbound real-time audio or video frame using the conversation's `ConversationKeyRing`.
+    pub fn decrypt_media_frame(
+        &self,
+        conversation_id: &ConversationId,
+        key_id: &ContentHash,
+        nonce: &[u8; 12],
+        salt: &[u8; 16],
+        ciphertext: &[u8],
+        aad: &[u8],
+    ) -> Result<Vec<u8>, StorageError> {
+        let ring = self.state.conversation_keys.get(conversation_id).ok_or_else(|| {
+            StorageError::Crypto(format!("missing conversation key ring for {conversation_id}"))
+        })?;
+        let key = ring.get(key_id).ok_or_else(|| {
+            StorageError::Crypto(format!("missing conversation key {}", key_id.short()))
+        })?;
+        key.decrypt_with_aad(nonce, salt, ciphertext, aad)
     }
 
     pub fn identity_chain(&self) -> &IdentityChain {
@@ -950,19 +1001,36 @@ impl LocalStore {
         })
     }
 
-    /// Create (or join) a channel, generating its initial 256-bit E2EE conversation key,
+    /// Create (or join) a text channel, generating its initial 256-bit E2EE conversation key,
     /// appending a hybrid-signed Genesis block, and recording `JoinChannel` in `AccountStateLog`.
     pub fn create_channel(
         &mut self,
         raw_name: String,
     ) -> Result<(ConversationId, MessageBlock), StorageError> {
-        let clean = raw_name.trim().trim_start_matches('#').trim().to_string();
+        self.create_channel_with_kind(raw_name, ChannelKind::Text)
+    }
+
+    /// Create (or join) a Text, Voice, or Video channel.
+    pub fn create_channel_with_kind(
+        &mut self,
+        raw_name: String,
+        kind: ChannelKind,
+    ) -> Result<(ConversationId, MessageBlock), StorageError> {
+        let clean = raw_name
+            .trim()
+            .trim_start_matches('#')
+            .trim()
+            .to_string();
         let name = if clean.is_empty() {
-            "general".to_string()
+            match kind {
+                ChannelKind::Text => "general".to_string(),
+                ChannelKind::Voice => "voice-lounge".to_string(),
+                ChannelKind::Video => "video-room".to_string(),
+            }
         } else {
             clean
         };
-        let conv_id = ConversationId::channel(&name.to_lowercase());
+        let conv_id = ConversationId::channel_with_kind(&name.to_lowercase(), kind);
         let local_uid = self.state.identity_chain.user_id.clone();
 
         let _ = self.ensure_conversation_key(&conv_id)?;
@@ -973,6 +1041,11 @@ impl LocalStore {
             .get(&conv_id)
             .and_then(|c| c.ordered_blocks().first().cloned().cloned());
 
+        let persisted_kind = match kind {
+            ChannelKind::Text => None,
+            other => Some(other),
+        };
+
         let block = if let Some(b) = existing_first {
             b
         } else {
@@ -981,6 +1054,7 @@ impl LocalStore {
                 MessagePayload::Genesis {
                     title: Some(name.clone()),
                     participants: vec![local_uid],
+                    channel_kind: persisted_kind,
                 },
             )?
         };
@@ -988,10 +1062,25 @@ impl LocalStore {
         self.append_account_op(AccountStateOp::JoinChannel {
             conversation_id: conv_id.clone(),
             name,
+            kind: persisted_kind,
             joined_at_ms: now_ms(),
         })?;
 
         Ok((conv_id, block))
+    }
+
+    pub fn channel_kind(&self, conversation_id: &ConversationId) -> ChannelKind {
+        if let Some(kind) = self.account_state_view().channel_kinds.get(conversation_id) {
+            return *kind;
+        }
+        if let Some(log) = self.state.conversations.get(conversation_id) {
+            return log.channel_kind();
+        }
+        conversation_id.channel_kind().unwrap_or(ChannelKind::Text)
+    }
+
+    pub fn channels_with_kind(&self) -> Vec<ChannelInfo> {
+        self.account_state_view().channel_infos()
     }
 
     pub fn leave_channel(
@@ -1011,11 +1100,17 @@ impl LocalStore {
         invitee: UserId,
     ) -> Result<MessageBlock, StorageError> {
         let _ = self.ensure_conversation_key(conversation_id)?;
+        let kind = self.channel_kind(conversation_id);
+        let persisted_kind = match kind {
+            ChannelKind::Text => None,
+            other => Some(other),
+        };
         self.append_message(
             conversation_id.clone(),
             MessagePayload::InviteMember {
                 user_id: invitee,
                 channel_name,
+                channel_kind: persisted_kind,
             },
         )
     }
@@ -1027,6 +1122,29 @@ impl LocalStore {
         &mut self,
         conversation_id: ConversationId,
         channel_name: String,
+        inviter_chain: IdentityChain,
+        wrapped_keys: Vec<WrappedConversationKey>,
+        blocks: Vec<MessageBlock>,
+        author_chains: Vec<IdentityChain>,
+    ) -> Result<usize, StorageError> {
+        self.accept_channel_invite_with_kind(
+            conversation_id,
+            channel_name,
+            None,
+            inviter_chain,
+            wrapped_keys,
+            blocks,
+            author_chains,
+        )
+    }
+
+    /// Verify and accept an inbound channel invitation with an explicit optional `ChannelKind`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn accept_channel_invite_with_kind(
+        &mut self,
+        conversation_id: ConversationId,
+        channel_name: String,
+        channel_kind: Option<ChannelKind>,
         inviter_chain: IdentityChain,
         wrapped_keys: Vec<WrappedConversationKey>,
         blocks: Vec<MessageBlock>,
@@ -1047,9 +1165,24 @@ impl LocalStore {
             }
         }
 
+        let resolved_kind = channel_kind
+            .or_else(|| {
+                self.state
+                    .conversations
+                    .get(&conversation_id)
+                    .map(|l| l.channel_kind())
+            })
+            .or_else(|| conversation_id.channel_kind())
+            .unwrap_or(ChannelKind::Text);
+        let persisted_kind = match resolved_kind {
+            ChannelKind::Text => None,
+            other => Some(other),
+        };
+
         self.append_account_op(AccountStateOp::JoinChannel {
             conversation_id,
             name: channel_name,
+            kind: persisted_kind,
             joined_at_ms: now_ms(),
         })?;
 

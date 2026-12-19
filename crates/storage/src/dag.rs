@@ -9,6 +9,7 @@ use crate::crypto::{ConversationKey, ConversationKeyRing, PqSigningKeypair};
 use crate::error::StorageError;
 use crate::hash::ContentHash;
 use crate::identity::{IdentityChain, UserId};
+use crate::media::ChannelKind;
 
 /// Unique identifier for a direct message thread or multi-user channel.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -23,9 +24,37 @@ impl ConversationId {
         Self(format!("dm:{}", hash.short()))
     }
 
-    /// Identifier for a named group channel.
+    /// Identifier for a named group text channel.
     pub fn channel(name: &str) -> Self {
-        Self(format!("chan:{}", name.trim()))
+        Self::channel_with_kind(name, ChannelKind::Text)
+    }
+
+    /// Identifier for a named channel of a specific kind (Text, Voice, or Video).
+    pub fn channel_with_kind(name: &str, kind: ChannelKind) -> Self {
+        let prefix = match kind {
+            ChannelKind::Text => "chan",
+            ChannelKind::Voice => "voice",
+            ChannelKind::Video => "video",
+        };
+        Self(format!("{prefix}:{}", name.trim()))
+    }
+
+    /// Returns `true` if this conversation is a text, voice, or video channel (not a DM).
+    pub fn is_channel(&self) -> bool {
+        self.channel_kind().is_some()
+    }
+
+    /// Infer the channel kind from the `ConversationId` prefix (if it is a channel).
+    pub fn channel_kind(&self) -> Option<ChannelKind> {
+        if self.0.starts_with("chan:") {
+            Some(ChannelKind::Text)
+        } else if self.0.starts_with("voice:") {
+            Some(ChannelKind::Voice)
+        } else if self.0.starts_with("video:") {
+            Some(ChannelKind::Video)
+        } else {
+            None
+        }
     }
 
     pub fn as_str(&self) -> &str {
@@ -55,10 +84,14 @@ pub enum MessagePayload {
     Genesis {
         title: Option<String>,
         participants: Vec<UserId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel_kind: Option<ChannelKind>,
     },
     InviteMember {
         user_id: UserId,
         channel_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel_kind: Option<ChannelKind>,
     },
     Text {
         body: String,
@@ -565,6 +598,25 @@ impl ConversationLog {
             }
         }
         None
+    }
+
+    pub fn channel_kind(&self) -> ChannelKind {
+        for block in self.ordered_blocks() {
+            match &block.payload {
+                MessagePayload::Genesis {
+                    channel_kind: Some(k),
+                    ..
+                }
+                | MessagePayload::InviteMember {
+                    channel_kind: Some(k),
+                    ..
+                } => return *k,
+                _ => {}
+            }
+        }
+        self.conversation_id
+            .channel_kind()
+            .unwrap_or(ChannelKind::Text)
     }
 
     pub fn ordered_blocks(&self) -> Vec<&MessageBlock> {
