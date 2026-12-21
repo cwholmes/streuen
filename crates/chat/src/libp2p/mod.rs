@@ -2141,6 +2141,11 @@ fn handle_incoming_media_frame(
                             session
                                 .remote_video_frames
                                 .insert(sender_uid.clone(), video_frame);
+                            let entry = session
+                                .remote_video_gens
+                                .entry(sender_uid.clone())
+                                .or_insert(0);
+                            *entry = entry.wrapping_add(1);
                         }
                     }
                     if let Some(p) = calls

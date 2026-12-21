@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicU8, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
 };
 
 use libp2p::PeerId;
@@ -1891,6 +1891,7 @@ mod native_impl {
         let start_time = Instant::now();
 
         while !stop.load(Ordering::Relaxed) {
+            let frame_start = Instant::now();
             let cur = settings.lock().unwrap().clone();
             let fps = cur.video_fps.clamp(2, 30) as u64;
             let frame_interval = Duration::from_millis((1000 / fps).max(33));
@@ -1909,12 +1910,16 @@ mod native_impl {
                         mirror_video_frame(&mut frame);
                     }
                     on_outbound(OutboundMediaEvent::VideoFrame(frame));
-                    thread::sleep(frame_interval);
+                    let remaining = frame_interval.saturating_sub(frame_start.elapsed());
+                    if !remaining.is_zero() {
+                        thread::sleep(remaining);
+                    }
                     continue;
                 }
                 // Give real hardware up to 2.5s to warm up before emitting test pattern fallback.
+                // Poll at 8 ms while awaiting the next AVFoundation frame to avoid 33 ms beat jitter.
                 if got_real_frame || start_time.elapsed() < Duration::from_millis(2500) {
-                    thread::sleep(Duration::from_millis(33));
+                    thread::sleep(Duration::from_millis(8));
                     continue;
                 }
             }
@@ -1923,7 +1928,10 @@ mod native_impl {
             let frame = generate_test_pattern_frame(pw, ph, tick, level, cur.video_mirror);
             tick = tick.wrapping_add(1);
             on_outbound(OutboundMediaEvent::VideoFrame(frame));
-            thread::sleep(frame_interval);
+            let remaining = frame_interval.saturating_sub(frame_start.elapsed());
+            if !remaining.is_zero() {
+                thread::sleep(remaining);
+            }
         }
         drop(cam);
     }
@@ -1952,6 +1960,7 @@ mod native_impl {
         let mut ffmpeg_failed = !try_ffmpeg;
 
         while !stop.load(Ordering::Relaxed) {
+            let frame_start = Instant::now();
             let cur = settings.lock().unwrap().clone();
             let fps = cur.video_fps.clamp(2, 30) as u64;
             let frame_interval = Duration::from_millis((1000 / fps).max(33));
@@ -1966,7 +1975,10 @@ mod native_impl {
             if !ffmpeg_failed {
                 if let Some(frame) = capture_single_ffmpeg_frame(pw, ph, cur.video_mirror) {
                     on_outbound(OutboundMediaEvent::VideoFrame(frame));
-                    thread::sleep(frame_interval);
+                    let remaining = frame_interval.saturating_sub(frame_start.elapsed());
+                    if !remaining.is_zero() {
+                        thread::sleep(remaining);
+                    }
                     continue;
                 } else {
                     ffmpeg_failed = true;
@@ -1977,7 +1989,10 @@ mod native_impl {
             let frame = generate_test_pattern_frame(pw, ph, tick, level, cur.video_mirror);
             tick = tick.wrapping_add(1);
             on_outbound(OutboundMediaEvent::VideoFrame(frame));
-            thread::sleep(frame_interval);
+            let remaining = frame_interval.saturating_sub(frame_start.elapsed());
+            if !remaining.is_zero() {
+                thread::sleep(remaining);
+            }
         }
     }
 
@@ -2152,6 +2167,7 @@ mod native_impl {
         stop_flag: Arc<AtomicBool>,
         settings: Arc<Mutex<MediaSettings>>,
         latest_frame: Arc<Mutex<Option<VideoFrame>>>,
+        frame_gen: Arc<AtomicU64>,
         status: String,
     }
 
@@ -2159,6 +2175,7 @@ mod native_impl {
         pub fn start(settings: MediaSettings) -> Self {
             let stop_flag = Arc::new(AtomicBool::new(false));
             let latest_frame = Arc::new(Mutex::new(None));
+            let frame_gen = Arc::new(AtomicU64::new(0));
             let wanted_virtual = matches!(
                 settings.video_device.as_deref(),
                 Some(VIRTUAL_CAMERA_ID) | Some(VIRTUAL_CAMERA_NAME)
@@ -2189,6 +2206,7 @@ mod native_impl {
 
             let stop_v = stop_flag.clone();
             let frame_v = latest_frame.clone();
+            let gen_v = frame_gen.clone();
             let settings_shared = Arc::new(Mutex::new(settings));
             let settings_v = settings_shared.clone();
             let enabled_v = Arc::new(AtomicBool::new(true));
@@ -2196,6 +2214,7 @@ mod native_impl {
             let outbound = Arc::new(move |ev: OutboundMediaEvent| {
                 if let OutboundMediaEvent::VideoFrame(f) = ev {
                     *frame_v.lock().unwrap() = Some(f);
+                    gen_v.fetch_add(1, Ordering::Release);
                 }
             });
 
@@ -2227,6 +2246,7 @@ mod native_impl {
                 stop_flag,
                 settings: settings_shared,
                 latest_frame,
+                frame_gen,
                 status,
             }
         }
@@ -2237,6 +2257,16 @@ mod native_impl {
 
         pub fn latest_frame(&self) -> Option<VideoFrame> {
             self.latest_frame.lock().unwrap().clone()
+        }
+
+        /// Returns `(current_gen, Some(frame))` only when a newer frame arrived since `last_gen`.
+        pub fn latest_frame_if_changed(&self, last_gen: u64) -> (u64, Option<VideoFrame>) {
+            let cur = self.frame_gen.load(Ordering::Acquire);
+            if cur == last_gen {
+                (cur, None)
+            } else {
+                (cur, self.latest_frame.lock().unwrap().clone())
+            }
         }
 
         pub fn status(&self) -> &str {

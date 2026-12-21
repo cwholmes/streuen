@@ -121,10 +121,10 @@ Source: [`crates/chat/src/media.rs`](../crates/chat/src/media.rs) (`AudioMixer`,
 
 Source: [`crates/chat/native/macos_av.m`](../crates/chat/native/macos_av.m), [`crates/storage/src/media.rs`](../crates/storage/src/media.rs), [`crates/chat/src/media.rs`](../crates/chat/src/media.rs), [`crates/chat-gui/src/video.rs`](../crates/chat-gui/src/video.rs)
 
-- **macOS AVFoundation Capture:** Opens the camera at `1280×720` (falling back to `640×480` → `352×288`) and runs an **aspect-ratio-preserving center crop + bilinear BGRA→RGB24 scaler** to the selected resolution preset (`160×120`, `320×240`, `640×360` default, or `1280×720`) with zero face stretching.
+- **macOS AVFoundation Capture:** Opens the camera at `1280×720` (falling back to `640×480` → `352×288`) and runs an **aspect-ratio-preserving center crop + bilinear BGRA→RGB24 scaler** to the selected resolution preset (`160×120`, `320×240`, `640×360` default, or `1280×720`) with zero face stretching. The capture loop paces frames against an `Instant` deadline (sleeping only the remaining interval) and polls AVFoundation every 8 ms to minimize frame-timing jitter.
 - **Live Settings Updates:** Adjusting resolution, FPS, or mirror updates `NativeCameraTestHandle` and `NativeCallMediaHandle` in place without restarting the camera session.
-- **Bitrate-Mapped JPEG Compression:** Outbound call frames are encoded via pure-Rust `JpegEncoder` before encryption (`150–2000 kbps` maps to JPEG quality `55–88`), reducing a `640×360` frame from ~691 KB raw RGB24 to ~15–35 KB.
-- **GPU Rendering (`chat-gui`):** `video_frame_to_render_image` converts RGB24 to GPUI's native BGRA `RenderImage` and explicitly drops superseded textures via `window.drop_image` each frame to prevent GPU atlas leaks.
+- **Off-Thread Latest-Frame-Wins JPEG Compression:** Local self-preview updates immediately with zero encoding delay, while outbound network encoding runs on a dedicated latest-frame-wins background worker thread (`streuen-video-encoder`)—and is skipped completely when no other connected call peers are present. Outbound frames use pure-Rust `JpegEncoder` (`150–2000 kbps` maps to JPEG quality `55–88`), reducing a `640×360` frame from ~691 KB raw RGB24 to ~15–35 KB.
+- **GPU Rendering (`chat-gui`):** `chat-gui` tracks lightweight monotonic frame generation counters (`active_call_light`, `camera_test_status_if_changed`) on a 60 Hz fast-path poll so it never re-decrypts chat history or clones unchanged RGB buffers; changed frames convert RGB24→BGRA `RenderImage` and explicitly drop superseded textures via `window.drop_image` to prevent GPU atlas leaks.
 
 ---
 

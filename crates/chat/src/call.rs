@@ -370,6 +370,10 @@ pub struct LocalCallSession {
     pub relayed_rx_packets: u64,
     pub audio_seq: u64,
     pub video_seq: u64,
+    /// Monotonic generation counter incremented whenever `local_video_frame` changes.
+    pub local_video_gen: u64,
+    /// Per-user monotonic generation counters incremented whenever `remote_video_frames[uid]` changes.
+    pub remote_video_gens: BTreeMap<UserId, u64>,
 }
 
 /// Outcome of inspecting an inbound media packet's sequence number against the sliding dedup window.
@@ -558,6 +562,7 @@ impl CallRegistry {
                         let still_present = map.values().any(|p| p.user_id == prev.user_id);
                         if !still_present {
                             session.remote_video_frames.remove(&prev.user_id);
+                            session.remote_video_gens.remove(&prev.user_id);
                         }
                     }
                 }
@@ -640,6 +645,52 @@ impl CallRegistry {
             relayed_tx_packets: session.relayed_tx_packets,
             relayed_rx_packets: session.relayed_rx_packets,
         })
+    }
+
+    /// Lightweight snapshot of the active call WITHOUT cloning large RGB video frame buffers,
+    /// paired with `(local_video_gen, remote_video_gens)` so UIs only fetch changed frames.
+    pub fn snapshot_without_frames(
+        &self,
+    ) -> Option<(ActiveCallSnapshot, u64, BTreeMap<UserId, u64>)> {
+        let session = self.active_session.as_ref()?;
+        let snap = ActiveCallSnapshot {
+            conversation_id: session.conversation_id.clone(),
+            channel_name: session.channel_name.clone(),
+            channel_kind: session.channel_kind,
+            local_muted: session.muted,
+            local_deafened: session.deafened,
+            local_video_enabled: session.video_enabled,
+            local_speaking: session.speaking,
+            local_audio_level: session.audio_level,
+            participants: self.participants_for(&session.conversation_id),
+            local_video_frame: None,
+            remote_video_frames: BTreeMap::new(),
+            audio_engine_status: session.audio_engine_status.clone(),
+            video_engine_status: session.video_engine_status.clone(),
+            tx_audio_packets: session.tx_audio_packets,
+            rx_audio_packets: session.rx_audio_packets,
+            tx_video_frames: session.tx_video_frames,
+            rx_video_frames: session.rx_video_frames,
+            relayed_tx_packets: session.relayed_tx_packets,
+            relayed_rx_packets: session.relayed_rx_packets,
+        };
+        Some((
+            snap,
+            session.local_video_gen,
+            session.remote_video_gens.clone(),
+        ))
+    }
+
+    pub fn local_video_frame(&self) -> Option<VideoFrame> {
+        self.active_session
+            .as_ref()
+            .and_then(|s| s.local_video_frame.clone())
+    }
+
+    pub fn remote_video_frame(&self, user_id: &UserId) -> Option<VideoFrame> {
+        self.active_session
+            .as_ref()
+            .and_then(|s| s.remote_video_frames.get(user_id).cloned())
     }
 
     pub fn active_conversation_id(&self) -> Option<ConversationId> {

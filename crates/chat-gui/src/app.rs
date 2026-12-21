@@ -11,7 +11,6 @@ use gpui::{
 use libp2p::{Multiaddr, PeerId, multiaddr::Protocol};
 use streuen_chat::{
     ActiveCallSnapshot, CallParticipant, ChatApp, ContactTicket, DeviceInventory, PairingTicket,
-    VideoFrame,
     app::{ToApp, ToChat},
 };
 use streuen_storage::{
@@ -164,13 +163,14 @@ pub struct StreuenApp {
     pub(crate) camera_test_active: bool,
     pub(crate) camera_test_status: String,
 
-    // Cached GPU textures for live video frames
+    // Cached GPU textures for live video frames (tracked via cheap generation counters, zero RGB byte comparisons)
     pub(crate) camera_preview_image: Option<Arc<RenderImage>>,
-    pub(crate) last_camera_frame: Option<VideoFrame>,
+    pub(crate) last_camera_gen: u64,
+    pub(crate) last_camera_dims: Option<(u16, u16)>,
     pub(crate) call_local_video_image: Option<Arc<RenderImage>>,
-    pub(crate) last_call_local_frame: Option<VideoFrame>,
+    pub(crate) last_call_local_gen: u64,
     pub(crate) call_remote_video_images: BTreeMap<UserId, Arc<RenderImage>>,
-    pub(crate) last_call_remote_frames: BTreeMap<UserId, VideoFrame>,
+    pub(crate) last_call_remote_gens: BTreeMap<UserId, u64>,
     pub(crate) pending_drop_images: Vec<Arc<RenderImage>>,
 
     // Reusable persistent composers & scroll handles
@@ -290,11 +290,12 @@ impl StreuenApp {
             camera_test_active: false,
             camera_test_status: "Stopped".to_string(),
             camera_preview_image: None,
-            last_camera_frame: None,
+            last_camera_gen: 0,
+            last_camera_dims: None,
             call_local_video_image: None,
-            last_call_local_frame: None,
+            last_call_local_gen: 0,
             call_remote_video_images: BTreeMap::new(),
-            last_call_remote_frames: BTreeMap::new(),
+            last_call_remote_gens: BTreeMap::new(),
             pending_drop_images: Vec::new(),
             dm_composer,
             channel_composer,
@@ -307,11 +308,12 @@ impl StreuenApp {
 
         app.refresh_snapshot(&[]);
 
-        // Spawn 30 FPS background poll loop to drain libp2p swarm events & live media updates.
+        // Spawn 60 Hz background poll loop to drain libp2p swarm events & live media updates.
+        // Only triggers GPUI re-renders when state or a video/audio frame generation actually changes.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(33))
+                    .timer(Duration::from_millis(16))
                     .await;
                 let keep_going = this.update(cx, |app, cx| {
                     app.poll_swarm_and_media(cx);
@@ -332,14 +334,87 @@ impl StreuenApp {
 
     fn poll_swarm_and_media(&mut self, cx: &mut Context<Self>) {
         let events = self.chat_app.drain_events();
-        let live_media_active = self.chat_app.active_call().is_some()
-            || self.chat_app.mic_test_status().0
-            || self.chat_app.camera_test_status().0;
+        let needs_full_refresh = events.iter().any(|ev| {
+            !matches!(
+                ev,
+                ToApp::CallMediaUpdated { .. } | ToApp::AudioFrameReceived { .. }
+            )
+        });
 
-        if !events.is_empty() || live_media_active {
+        if needs_full_refresh {
             self.refresh_snapshot(&events);
             cx.notify();
+        } else if self.refresh_live_media_only() {
+            cx.notify();
         }
+    }
+
+    /// Lightweight hot-path refresh for active calls, mic test, and camera preview.
+    /// Avoids locking `LocalStore`, re-decrypting chat history, or cloning unchanged RGB frames.
+    fn refresh_live_media_only(&mut self) -> bool {
+        let mut changed = false;
+
+        // 1. Active call metadata + changed video textures only
+        let prev_call = self.active_call.clone();
+        if let Some((snap, local_gen, remote_gens)) = self.chat_app.active_call_light() {
+            if prev_call.as_ref() != Some(&snap) {
+                changed = true;
+            }
+            self.active_call = Some(snap);
+            if self.sync_call_video_textures_by_gen(local_gen, &remote_gens) {
+                changed = true;
+            }
+        } else if self.active_call.is_some() {
+            self.active_call = None;
+            self.clear_call_video_textures();
+            changed = true;
+        }
+
+        // 2. Mic test live VU meter
+        let (mic_on, mic_level, mic_speaking, mic_status) = self.chat_app.mic_test_status();
+        if self.mic_test_active != mic_on
+            || (mic_on
+                && (self.mic_test_level != mic_level
+                    || self.mic_test_speaking != mic_speaking
+                    || self.mic_test_status != mic_status))
+        {
+            self.mic_test_active = mic_on;
+            self.mic_test_level = mic_level;
+            self.mic_test_speaking = mic_speaking;
+            self.mic_test_status = mic_status;
+            changed = true;
+        }
+
+        // 3. Settings live camera preview (fetch RGB frame ONLY when frame_gen increments)
+        let (cam_on, cam_gen, maybe_cam_frame, cam_status) = self
+            .chat_app
+            .camera_test_status_if_changed(self.last_camera_gen);
+        if self.camera_test_active != cam_on || (cam_on && self.camera_test_status != cam_status) {
+            self.camera_test_active = cam_on;
+            self.camera_test_status = cam_status;
+            changed = true;
+        }
+        if cam_on {
+            if let Some(frame) = maybe_cam_frame
+                && let Some(img) = video_frame_to_render_image(&frame)
+            {
+                if let Some(old) = self.camera_preview_image.replace(img) {
+                    self.pending_drop_images.push(old);
+                }
+                self.last_camera_gen = cam_gen;
+                self.last_camera_dims = Some((frame.width, frame.height));
+                changed = true;
+            }
+        } else if self.camera_preview_image.is_some() || self.last_camera_gen != 0 {
+            if let Some(old) = self.camera_preview_image.take() {
+                self.pending_drop_images.push(old);
+            }
+            self.last_camera_gen = 0;
+            self.last_camera_dims = None;
+            changed = true;
+        }
+
+        changed
     }
 
     pub fn refresh_snapshot(&mut self, events: &[ToApp]) {
@@ -465,95 +540,76 @@ impl StreuenApp {
             self.selected_channel_id = self.channels.first().map(|c| c.conversation_id.clone());
         }
 
-        // Active call & video frames
-        self.active_call = self.chat_app.active_call();
-        self.sync_call_video_textures();
-
-        // Media settings & live test monitors
+        // Active call, media settings, and live video/mic test state
         self.media_settings = self.chat_app.media_settings();
-        let (mic_on, mic_level, mic_speaking, mic_status) = self.chat_app.mic_test_status();
-        self.mic_test_active = mic_on;
-        self.mic_test_level = mic_level;
-        self.mic_test_speaking = mic_speaking;
-        self.mic_test_status = mic_status;
-
-        let (cam_on, cam_frame, cam_status) = self.chat_app.camera_test_status();
-        self.camera_test_active = cam_on;
-        self.camera_test_status = cam_status;
-        if cam_on {
-            if let Some(frame) = cam_frame
-                && self.last_camera_frame.as_ref() != Some(&frame)
-                && let Some(img) = video_frame_to_render_image(&frame)
-            {
-                if let Some(old) = self.camera_preview_image.replace(img) {
-                    self.pending_drop_images.push(old);
-                }
-                self.last_camera_frame = Some(frame);
-            }
-        } else {
-            if let Some(old) = self.camera_preview_image.take() {
-                self.pending_drop_images.push(old);
-            }
-            self.last_camera_frame = None;
-        }
+        let _ = self.refresh_live_media_only();
     }
 
-    fn sync_call_video_textures(&mut self) {
-        let Some(ref call) = self.active_call else {
-            if let Some(old) = self.call_local_video_image.take() {
-                self.pending_drop_images.push(old);
-            }
-            self.last_call_local_frame = None;
-            for (_, old) in self.call_remote_video_images.drain_filter_compat() {
-                self.pending_drop_images.push(old);
-            }
-            self.last_call_remote_frames.clear();
-            return;
-        };
+    fn clear_call_video_textures(&mut self) {
+        if let Some(old) = self.call_local_video_image.take() {
+            self.pending_drop_images.push(old);
+        }
+        self.last_call_local_gen = 0;
+        for (_, old) in self.call_remote_video_images.drain_filter_compat() {
+            self.pending_drop_images.push(old);
+        }
+        self.last_call_remote_gens.clear();
+    }
 
-        // Local preview
-        if let Some(ref frame) = call.local_video_frame {
-            if self.last_call_local_frame.as_ref() != Some(frame)
-                && let Some(img) = video_frame_to_render_image(frame)
-            {
-                if let Some(old) = self.call_local_video_image.replace(img) {
-                    self.pending_drop_images.push(old);
+    fn sync_call_video_textures_by_gen(
+        &mut self,
+        local_gen: u64,
+        remote_gens: &BTreeMap<UserId, u64>,
+    ) -> bool {
+        let mut changed = false;
+
+        // Local preview: fetch & convert ONLY when generation counter changes.
+        if local_gen != self.last_call_local_gen {
+            self.last_call_local_gen = local_gen;
+            if let Some(frame) = self.chat_app.active_call_local_frame() {
+                if let Some(img) = video_frame_to_render_image(&frame) {
+                    if let Some(old) = self.call_local_video_image.replace(img) {
+                        self.pending_drop_images.push(old);
+                    }
+                    changed = true;
                 }
-                self.last_call_local_frame = Some(frame.clone());
-            }
-        } else {
-            if let Some(old) = self.call_local_video_image.take() {
+            } else if let Some(old) = self.call_local_video_image.take() {
                 self.pending_drop_images.push(old);
+                changed = true;
             }
-            self.last_call_local_frame = None;
         }
 
         // Remove stale remote video entries
         let stale_users: Vec<UserId> = self
             .call_remote_video_images
             .keys()
-            .filter(|uid| !call.remote_video_frames.contains_key(*uid))
+            .filter(|uid| !remote_gens.contains_key(*uid))
             .cloned()
             .collect();
         for uid in stale_users {
             if let Some(old) = self.call_remote_video_images.remove(&uid) {
                 self.pending_drop_images.push(old);
             }
-            self.last_call_remote_frames.remove(&uid);
+            self.last_call_remote_gens.remove(&uid);
+            changed = true;
         }
 
         // Update changed remote video frames
-        for (uid, frame) in &call.remote_video_frames {
-            if self.last_call_remote_frames.get(uid) != Some(frame)
-                && let Some(img) = video_frame_to_render_image(frame)
-            {
-                if let Some(old) = self.call_remote_video_images.insert(uid.clone(), img) {
-                    self.pending_drop_images.push(old);
+        for (uid, &gen_id) in remote_gens {
+            if self.last_call_remote_gens.get(uid).copied() != Some(gen_id) {
+                self.last_call_remote_gens.insert(uid.clone(), gen_id);
+                if let Some(frame) = self.chat_app.active_call_remote_frame(uid)
+                    && let Some(img) = video_frame_to_render_image(&frame)
+                {
+                    if let Some(old) = self.call_remote_video_images.insert(uid.clone(), img) {
+                        self.pending_drop_images.push(old);
+                    }
+                    changed = true;
                 }
-                self.last_call_remote_frames
-                    .insert(uid.clone(), frame.clone());
             }
         }
+
+        changed
     }
 
     pub fn flush_dropped_images(&mut self, window: &mut Window) {

@@ -5,6 +5,11 @@ pub mod users;
 use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{
+    Condvar,
+    atomic::{AtomicU32, Ordering},
+};
 
 use futures_channel::mpsc::{self, UnboundedReceiver};
 use libp2p::{Multiaddr, PeerId};
@@ -50,6 +55,10 @@ pub struct ChatApp {
     #[cfg(not(target_arch = "wasm32"))]
     media_handle: Option<NativeCallMediaHandle>,
     #[cfg(not(target_arch = "wasm32"))]
+    video_encoder_slot: Option<Arc<(Mutex<(Option<VideoFrame>, bool)>, Condvar)>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    video_bitrate_kbps: Arc<AtomicU32>,
+    #[cfg(not(target_arch = "wasm32"))]
     mic_test: Option<NativeMicTestHandle>,
     #[cfg(not(target_arch = "wasm32"))]
     camera_test: Option<NativeCameraTestHandle>,
@@ -76,7 +85,11 @@ impl ChatApp {
         let active_pairing = Arc::new(Mutex::new(None));
         let mailbox = Arc::new(Mutex::new(MailboxStore::new()));
         let calls = Arc::new(Mutex::new(CallRegistry::new()));
-        let sample_rate = store.lock().unwrap().media_settings().sample_rate_hz;
+        let (sample_rate, initial_bitrate) = {
+            let guard = store.lock().unwrap();
+            let ms = guard.media_settings();
+            (ms.sample_rate_hz, ms.video_bitrate_kbps)
+        };
         let audio_mixer = Arc::new(Mutex::new(AudioMixer::new(sample_rate)));
         let (app_tx, app_rx) = mpsc::unbounded();
 
@@ -106,6 +119,10 @@ impl ChatApp {
             chat_behavior,
             #[cfg(not(target_arch = "wasm32"))]
             media_handle: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            video_encoder_slot: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            video_bitrate_kbps: Arc::new(AtomicU32::new(initial_bitrate)),
             #[cfg(not(target_arch = "wasm32"))]
             mic_test: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -322,6 +339,8 @@ impl ChatApp {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
+            self.video_bitrate_kbps
+                .store(saved.video_bitrate_kbps, Ordering::Relaxed);
             if self.mic_test.is_some() {
                 self.mic_test = Some(NativeMicTestHandle::start(saved.clone()));
             }
@@ -405,6 +424,21 @@ impl ChatApp {
         match &self.camera_test {
             Some(h) => (true, h.latest_frame(), h.status().to_string()),
             None => (false, None, "Camera preview stopped".to_string()),
+        }
+    }
+
+    /// Return `(active, frame_gen, changed_frame, status_label)` without cloning RGB bytes if unchanged.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn camera_test_status_if_changed(
+        &self,
+        last_gen: u64,
+    ) -> (bool, u64, Option<VideoFrame>, String) {
+        match &self.camera_test {
+            Some(h) => {
+                let (gen_id, frame) = h.latest_frame_if_changed(last_gen);
+                (true, gen_id, frame, h.status().to_string())
+            }
+            None => (false, 0, None, "Camera preview stopped".to_string()),
         }
     }
 
@@ -495,6 +529,8 @@ impl ChatApp {
                 relayed_rx_packets: 0,
                 audio_seq: 0,
                 video_seq: 0,
+                local_video_gen: 0,
+                remote_video_gens: BTreeMap::new(),
             });
             calls.upsert_participant(
                 &conversation_id,
@@ -538,6 +574,11 @@ impl ChatApp {
     pub fn drop_call(&mut self) -> Result<(), error::ChatAppError> {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if let Some(slot) = self.video_encoder_slot.take() {
+                let (lock, cvar) = &*slot;
+                lock.lock().unwrap().1 = true;
+                cvar.notify_all();
+            }
             if let Some(handle) = self.media_handle.take() {
                 handle.stop();
             }
@@ -683,6 +724,7 @@ impl ChatApp {
             session.video_enabled = !session.video_enabled;
             if !session.video_enabled {
                 session.local_video_frame = None;
+                session.local_video_gen = session.local_video_gen.wrapping_add(1);
             }
             let cid = session.conversation_id.clone();
             let muted = session.muted;
@@ -725,6 +767,22 @@ impl ChatApp {
     /// Snapshot of the currently active voice/video call (if joined).
     pub fn active_call(&self) -> Option<ActiveCallSnapshot> {
         self.calls.lock().unwrap().snapshot()
+    }
+
+    /// Lightweight snapshot of active call metadata without cloning large RGB video buffers,
+    /// paired with `(local_video_gen, remote_video_gens)` for fast change detection.
+    pub fn active_call_light(&self) -> Option<(ActiveCallSnapshot, u64, BTreeMap<UserId, u64>)> {
+        self.calls.lock().unwrap().snapshot_without_frames()
+    }
+
+    /// Fetch the latest local video frame for the active call (only call when `local_video_gen` changes).
+    pub fn active_call_local_frame(&self) -> Option<VideoFrame> {
+        self.calls.lock().unwrap().local_video_frame()
+    }
+
+    /// Fetch the latest remote video frame for `user_id` (only call when `remote_video_gens[user_id]` changes).
+    pub fn active_call_remote_frame(&self, user_id: &UserId) -> Option<VideoFrame> {
+        self.calls.lock().unwrap().remote_video_frame(user_id)
     }
 
     /// List active call participants for any voice/video channel (even if we have not joined).
@@ -792,6 +850,7 @@ impl ChatApp {
                     return;
                 }
                 session.local_video_frame = Some(frame.clone());
+                session.local_video_gen = session.local_video_gen.wrapping_add(1);
                 Some(session.conversation_id.clone())
             } else {
                 None
@@ -829,11 +888,18 @@ impl ChatApp {
     fn restart_native_media_engine(&mut self, conversation_id: &ConversationId) {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if let Some(slot) = self.video_encoder_slot.take() {
+                let (lock, cvar) = &*slot;
+                lock.lock().unwrap().1 = true;
+                cvar.notify_all();
+            }
             if let Some(old) = self.media_handle.take() {
                 old.stop();
             }
 
             let settings = self.media_settings();
+            self.video_bitrate_kbps
+                .store(settings.video_bitrate_kbps, Ordering::Relaxed);
             let local_peer = self.device_peer_id();
             let (muted, deafened, is_video_chan, video_enabled) = {
                 let calls = self.calls.lock().unwrap();
@@ -848,8 +914,62 @@ impl ChatApp {
                 )
             };
 
+            // Dedicated latest-frame-wins background JPEG encoder thread so outbound video
+            // compression never stalls camera capture or local self-preview FPS.
+            let encoder_slot: Option<Arc<(Mutex<(Option<VideoFrame>, bool)>, Condvar)>> =
+                if is_video_chan {
+                    let slot = Arc::new((Mutex::new((None::<VideoFrame>, false)), Condvar::new()));
+                    let slot_worker = slot.clone();
+                    let behavior_enc = self.chat_behavior.clone();
+                    let cid_enc = conversation_id.clone();
+                    let bitrate_enc = self.video_bitrate_kbps.clone();
+                    std::thread::Builder::new()
+                        .name("streuen-video-encoder".into())
+                        .spawn(move || {
+                            let (lock, cvar) = &*slot_worker;
+                            loop {
+                                let frame = {
+                                    let mut guard = lock.lock().unwrap();
+                                    while guard.0.is_none() && !guard.1 {
+                                        guard = cvar.wait(guard).unwrap();
+                                    }
+                                    if guard.1 {
+                                        break;
+                                    }
+                                    guard.0.take()
+                                };
+                                let Some(frame) = frame else {
+                                    continue;
+                                };
+                                let width = frame.width;
+                                let height = frame.height;
+                                let bitrate = bitrate_enc.load(Ordering::Relaxed);
+                                let (media_kind, payload) =
+                                    match encode_video_frame_jpeg(&frame, bitrate) {
+                                        Some(jpeg) => {
+                                            (EncryptedMediaKind::VideoJpeg { width, height }, jpeg)
+                                        }
+                                        None => (
+                                            EncryptedMediaKind::VideoRgb { width, height },
+                                            frame.rgb,
+                                        ),
+                                    };
+                                behavior_enc.send(ToChat::SendMediaPacket {
+                                    conversation_id: cid_enc.clone(),
+                                    media_kind,
+                                    payload,
+                                });
+                            }
+                        })
+                        .ok();
+                    self.video_encoder_slot = Some(slot.clone());
+                    Some(slot)
+                } else {
+                    None
+                };
+
             let calls_cb = self.calls.clone();
-            let store_cb = self.store.clone();
+            let connected_cb = self.connected_peers.clone();
             let behavior_cb = self.chat_behavior.clone();
             let app_tx_cb = self.app_tx.clone();
             let cid = conversation_id.clone();
@@ -932,32 +1052,46 @@ impl ChatApp {
                         }
                     }
                     OutboundMediaEvent::VideoFrame(frame) => {
-                        let width = frame.width;
-                        let height = frame.height;
-                        let bitrate = store_cb.lock().unwrap().media_settings().video_bitrate_kbps;
-                        let (media_kind, payload) = match encode_video_frame_jpeg(&frame, bitrate) {
-                            Some(jpeg) => (EncryptedMediaKind::VideoJpeg { width, height }, jpeg),
-                            None => (
-                                EncryptedMediaKind::VideoRgb { width, height },
-                                frame.rgb.clone(),
-                            ),
-                        };
-                        {
+                        // 1. Update local self-preview immediately with zero encoding delay.
+                        //    Only clone the frame when handing off to the background encoder
+                        //    for active remote call participants.
+                        let frame_for_network = {
+                            let connected = connected_cb.lock().unwrap();
                             let mut calls = calls_cb.lock().unwrap();
+                            let has_peer = calls
+                                .rosters
+                                .get(&cid)
+                                .map(|m| {
+                                    m.keys()
+                                        .any(|pid| *pid != local_peer && connected.contains(pid))
+                                })
+                                .unwrap_or(false);
+                            let network_copy = if has_peer { Some(frame.clone()) } else { None };
                             if let Some(s) = calls.active_session.as_mut() {
                                 if s.conversation_id == cid {
                                     s.local_video_frame = Some(frame);
+                                    s.local_video_gen = s.local_video_gen.wrapping_add(1);
                                 }
                             }
-                        }
-                        behavior_cb.send(ToChat::SendMediaPacket {
-                            conversation_id: cid.clone(),
-                            media_kind,
-                            payload,
-                        });
+                            network_copy
+                        };
                         let _ = app_tx_cb.unbounded_send(ToApp::CallMediaUpdated {
                             conversation_id: cid.clone(),
                         });
+
+                        // 2. Skip JPEG encoding entirely when alone in a call; otherwise hand
+                        //    to the non-blocking latest-frame-wins background encoder thread.
+                        if let Some(net_frame) = frame_for_network {
+                            if let Some(ref slot) = encoder_slot {
+                                let (lock, cvar) = &**slot;
+                                if let Ok(mut guard) = lock.lock() {
+                                    if !guard.1 {
+                                        guard.0 = Some(net_frame);
+                                        cvar.notify_one();
+                                    }
+                                }
+                            }
+                        }
                     }
                 },
             );

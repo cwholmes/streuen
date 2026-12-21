@@ -732,9 +732,8 @@ impl StreuenApp {
 
         let camera_preview_card = self.camera_test_active.then(|| {
             let live_res = self
-                .last_camera_frame
-                .as_ref()
-                .map(|f| format!("{}×{} · {} FPS", f.width, f.height, s.video_fps))
+                .last_camera_dims
+                .map(|(w, h)| format!("{w}×{h} · {} FPS", s.video_fps))
                 .unwrap_or_else(|| format!("{} · {} FPS", s.video_resolution.label(), s.video_fps));
 
             let mut quick_res_row = div().flex().items_center().gap(px(6.0));
