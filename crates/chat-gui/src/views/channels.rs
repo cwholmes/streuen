@@ -799,14 +799,27 @@ impl StreuenApp {
                 div()
                     .text_xs()
                     .text_color(palette.text_muted)
-                    .child(format!(
-                        "Audio: {} · TX/RX Audio {}/{} · Video {}/{}",
-                        call.audio_engine_status,
-                        call.tx_audio_packets,
-                        call.rx_audio_packets,
-                        call.tx_video_frames,
-                        call.rx_video_frames
-                    )),
+                    .child(if call.relayed_tx_packets > 0 || call.relayed_rx_packets > 0 {
+                        format!(
+                            "Audio: {} · Stream TX/RX Audio {}/{} · Video {}/{} · Relay TX/RX {}/{}",
+                            call.audio_engine_status,
+                            call.tx_audio_packets,
+                            call.rx_audio_packets,
+                            call.tx_video_frames,
+                            call.rx_video_frames,
+                            call.relayed_tx_packets,
+                            call.relayed_rx_packets
+                        )
+                    } else {
+                        format!(
+                            "Audio: {} · Stream TX/RX Audio {}/{} · Video {}/{}",
+                            call.audio_engine_status,
+                            call.tx_audio_packets,
+                            call.rx_audio_packets,
+                            call.tx_video_frames,
+                            call.rx_video_frames
+                        )
+                    }),
             )
     }
 

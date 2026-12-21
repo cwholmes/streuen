@@ -23,11 +23,13 @@ use std::{
 
 use crate::call::{CallSignalAction, EncryptedMediaKind};
 use crate::discovery::{ContactTicket, PairingTicket};
+use crate::libp2p::media_stream::MediaStreamBehaviour;
 use crate::libp2p::protocol::{SyncRequest, SyncResponse};
 
 #[derive(NetworkBehaviour)]
 pub struct ChatBehaviour {
     pub request_response: request_response::cbor::Behaviour<SyncRequest, SyncResponse>,
+    pub media_stream: MediaStreamBehaviour,
     relay_client: Toggle<relay::client::Behaviour>,
     pub kad: Toggle<kad::Behaviour<kad::store::MemoryStore>>,
     pub rendezvous: rendezvous::client::Behaviour,
@@ -84,6 +86,7 @@ impl ChatBehaviour {
 
         Ok(Self {
             request_response,
+            media_stream: MediaStreamBehaviour::new(),
             relay_client: relay_client.into(),
             kad: Some(kad).into(),
             rendezvous,

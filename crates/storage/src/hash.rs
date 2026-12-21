@@ -25,6 +25,10 @@ impl ContentHash {
         Ok(Self::digest(&bytes))
     }
 
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }

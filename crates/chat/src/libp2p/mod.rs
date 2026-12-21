@@ -1,4 +1,5 @@
 pub(crate) mod behaviour;
+pub mod media_stream;
 pub mod protocol;
 
 use std::collections::{HashMap, HashSet};
@@ -19,13 +20,15 @@ use streuen_storage::{
 
 use crate::app::{self, ToApp};
 use crate::call::{
-    CallParticipant, CallParticipantWire, CallRegistry, CallSignalAction, EncryptedMediaKind,
-    VideoFrame, media_packet_aad,
+    CallParticipant, CallParticipantWire, CallRegistry, CallSignalAction, DEFAULT_MEDIA_MAX_HOPS,
+    EncryptedMediaKind, MediaFrameWire, MediaRelayRouter, PacketOrderDecision, VideoFrame,
+    media_packet_aad,
 };
 use crate::discovery::{
     PairingTicket, derive_kad_provider_key, derive_rendezvous_namespace, epoch_day,
 };
 use crate::libp2p::behaviour::{ChatBehaviourEvent, ChatToSwarm};
+use crate::libp2p::media_stream::MediaStreamEvent;
 use crate::libp2p::protocol::{SyncRequest, SyncResponse};
 use crate::media::{AudioMixer, decode_mulaw_f32, decode_video_frame_jpeg};
 
@@ -303,6 +306,13 @@ fn trigger_sync_with_peer(
             },
         );
         if is_call_chan {
+            let direct_peers: Vec<PeerId> = shared
+                .connected_peers
+                .lock()
+                .unwrap()
+                .iter()
+                .copied()
+                .collect();
             let action = match &active_call_info {
                 Some((active_cid, muted, deafened, video_enabled))
                     if active_cid == &conversation_id =>
@@ -311,6 +321,7 @@ fn trigger_sync_with_peer(
                         muted: *muted,
                         deafened: *deafened,
                         video_enabled: *video_enabled,
+                        direct_peers,
                     }
                 }
                 _ => CallSignalAction::QueryState,
@@ -448,6 +459,7 @@ async fn run_swarm_loop(mut swarm: Swarm<behaviour::ChatBehaviour>, shared: Shar
     let mut connected_peers: HashSet<PeerId> = HashSet::new();
     let mut pending_pairings: HashMap<PeerId, PairingTicket> = HashMap::new();
     let mut peer_kem_cache: HashMap<PeerId, HybridKemPublicKey> = HashMap::new();
+    let mut media_router = MediaRelayRouter::new();
 
     loop {
         if let Some(event) = swarm.next().await {
@@ -520,6 +532,7 @@ async fn run_swarm_loop(mut swarm: Swarm<behaviour::ChatBehaviour>, shared: Shar
                         connected_peers.remove(&peer_id);
                         shared.connected_peers.lock().unwrap().remove(&peer_id);
                         shared.audio_mixer.lock().unwrap().remove_peer(&peer_id);
+                        media_router.remove_peer(&peer_id);
                         let affected_calls = shared
                             .calls
                             .lock()
@@ -807,12 +820,36 @@ async fn run_swarm_loop(mut swarm: Swarm<behaviour::ChatBehaviour>, shared: Shar
                                 set.remove(&local_peer);
                                 set.into_iter().collect()
                             };
+                            // Advertise our directly connected peers so call members can make
+                            // topology-aware relay decisions (avoiding redundant forwarding).
+                            let local_peer = shared.store.lock().unwrap().device_peer_id();
+                            let mut action_with_peers = action;
+                            let local_direct: Vec<PeerId> =
+                                connected_peers.iter().copied().collect();
+                            match &mut action_with_peers {
+                                CallSignalAction::Join { direct_peers, .. }
+                                | CallSignalAction::StateUpdate { direct_peers, .. } => {
+                                    *direct_peers = local_direct.clone();
+                                    let mut calls = shared.calls.lock().unwrap();
+                                    if let Some(p) = calls
+                                        .rosters
+                                        .get_mut(&conversation_id)
+                                        .and_then(|m| m.get_mut(&local_peer))
+                                    {
+                                        p.direct_peers = local_direct;
+                                    }
+                                }
+                                CallSignalAction::Leave => {
+                                    media_router.clear_conversation(&conversation_id);
+                                }
+                                _ => {}
+                            }
                             for peer in targets {
                                 swarm.behaviour_mut().request_response.send_request(
                                     &peer,
                                     SyncRequest::CallSignal {
                                         conversation_id: conversation_id.clone(),
-                                        action: action.clone(),
+                                        action: action_with_peers.clone(),
                                     },
                                 );
                             }
@@ -825,6 +862,9 @@ async fn run_swarm_loop(mut swarm: Swarm<behaviour::ChatBehaviour>, shared: Shar
                             let local_peer = { shared.store.lock().unwrap().device_peer_id() };
                             let (targets, sequence) = {
                                 let mut calls = shared.calls.lock().unwrap();
+                                // Send to every directly connected participant in this call;
+                                // participants unreachable directly will receive relayed copies via
+                                // connected call members automatically.
                                 let targets: Vec<PeerId> = calls
                                     .participants_for(&conversation_id)
                                     .into_iter()
@@ -877,21 +917,24 @@ async fn run_swarm_loop(mut swarm: Swarm<behaviour::ChatBehaviour>, shared: Shar
                                     store.encrypt_media_frame(&conversation_id, &payload, &aad)
                                 };
                                 if let Ok((epoch, key_id, nonce, salt, ciphertext)) = encrypted {
-                                    for peer in targets {
-                                        swarm.behaviour_mut().request_response.send_request(
-                                            &peer,
-                                            SyncRequest::EncryptedMediaPacket {
-                                                conversation_id: conversation_id.clone(),
-                                                media_kind: media_kind.clone(),
-                                                sequence,
-                                                epoch,
-                                                key_id,
-                                                nonce,
-                                                salt,
-                                                ciphertext: ciphertext.clone(),
-                                            },
-                                        );
-                                    }
+                                    let wire = MediaFrameWire {
+                                        conversation_id,
+                                        origin_peer_id: local_peer,
+                                        hop_count: 0,
+                                        max_hops: DEFAULT_MEDIA_MAX_HOPS,
+                                        media_kind,
+                                        sequence,
+                                        epoch,
+                                        key_id,
+                                        nonce,
+                                        salt,
+                                        ciphertext,
+                                    };
+                                    // Stream over persistent binary audio/video substreams (zero per-packet ACK/CBOR).
+                                    swarm
+                                        .behaviour_mut()
+                                        .media_stream
+                                        .send_frame_to_peers(&targets, &wire);
                                 }
                             }
                         }
@@ -1017,6 +1060,19 @@ async fn run_swarm_loop(mut swarm: Swarm<behaviour::ChatBehaviour>, shared: Shar
                             }
                         }
                     },
+                    ChatBehaviourEvent::MediaStream(MediaStreamEvent::FrameReceived {
+                        from_peer,
+                        frame,
+                    }) => {
+                        handle_incoming_media_frame(
+                            &mut swarm,
+                            &shared,
+                            &connected_peers,
+                            &mut media_router,
+                            from_peer,
+                            frame,
+                        );
+                    }
                     ChatBehaviourEvent::RequestResponse(request_response::Event::Message {
                         peer,
                         message,
@@ -1030,6 +1086,7 @@ async fn run_swarm_loop(mut swarm: Swarm<behaviour::ChatBehaviour>, shared: Shar
                                 &shared,
                                 &connected_peers,
                                 &mut peer_kem_cache,
+                                &mut media_router,
                                 peer,
                                 request,
                                 channel,
@@ -1090,6 +1147,7 @@ fn handle_sync_request(
     shared: &SharedSwarmState,
     connected_peers: &HashSet<PeerId>,
     peer_kem_cache: &mut HashMap<PeerId, HybridKemPublicKey>,
+    media_router: &mut MediaRelayRouter,
     peer: PeerId,
     request: SyncRequest,
     channel: request_response::ResponseChannel<SyncResponse>,
@@ -1647,28 +1705,31 @@ fn handle_sync_request(
             conversation_id,
             action,
         } => {
-            let (sender_uid, sender_name) = {
+            let (local_peer, sender_uid, sender_name) = {
                 let store = shared.store.lock().unwrap();
+                let local = store.device_peer_id();
                 let uid = store.user_id_for_device(&peer);
                 let name = uid
                     .as_ref()
                     .and_then(|u| store.known_display_names().get(u).cloned())
                     .or_else(|| uid.as_ref().map(|u| u.short()))
                     .unwrap_or_else(|| peer.to_base58().chars().take(10).collect());
-                (uid, name)
+                (local, uid, name)
             };
 
             let mut changed = false;
+            let mut relay_roster_sync = false;
             let active_participants: Vec<CallParticipantWire> = {
                 let mut calls = shared.calls.lock().unwrap();
-                if let Some(uid) = sender_uid {
-                    let ts = now_ms();
-                    match action {
-                        CallSignalAction::Join {
-                            muted,
-                            deafened,
-                            video_enabled,
-                        } => {
+                let ts = now_ms();
+                match action {
+                    CallSignalAction::Join {
+                        muted,
+                        deafened,
+                        video_enabled,
+                        direct_peers,
+                    } => {
+                        if let Some(uid) = sender_uid {
                             let existing_joined = calls
                                 .rosters
                                 .get(&conversation_id)
@@ -1688,23 +1749,30 @@ fn handle_sync_request(
                                     audio_level: 0,
                                     joined_at_ms: existing_joined,
                                     last_seen_ms: ts,
+                                    direct_peers,
                                 },
                             );
                             changed = true;
+                            relay_roster_sync = true;
                         }
-                        CallSignalAction::Leave => {
-                            if calls.remove_participant(&conversation_id, &peer) {
-                                changed = true;
-                            }
-                            shared.audio_mixer.lock().unwrap().remove_peer(&peer);
+                    }
+                    CallSignalAction::Leave => {
+                        if calls.remove_participant(&conversation_id, &peer) {
+                            changed = true;
+                            relay_roster_sync = true;
                         }
-                        CallSignalAction::StateUpdate {
-                            muted,
-                            deafened,
-                            video_enabled,
-                            speaking,
-                            audio_level,
-                        } => {
+                        shared.audio_mixer.lock().unwrap().remove_peer(&peer);
+                        media_router.remove_peer(&peer);
+                    }
+                    CallSignalAction::StateUpdate {
+                        muted,
+                        deafened,
+                        video_enabled,
+                        speaking,
+                        audio_level,
+                        direct_peers,
+                    } => {
+                        if let Some(uid) = sender_uid {
                             let existing_joined = calls
                                 .rosters
                                 .get(&conversation_id)
@@ -1724,12 +1792,42 @@ fn handle_sync_request(
                                     audio_level,
                                     joined_at_ms: existing_joined,
                                     last_seen_ms: ts,
+                                    direct_peers,
                                 },
                             );
                             changed = true;
+                            relay_roster_sync = true;
                         }
-                        CallSignalAction::QueryState => {}
                     }
+                    CallSignalAction::RosterSync { participants } => {
+                        for wire in participants {
+                            if wire.device_peer_id == local_peer {
+                                continue;
+                            }
+                            let participant: CallParticipant = wire.into();
+                            let prev = calls
+                                .rosters
+                                .get(&conversation_id)
+                                .and_then(|m| m.get(&participant.device_peer_id))
+                                .cloned();
+                            if prev
+                                .as_ref()
+                                .map(|p| {
+                                    (&p.muted, &p.deafened, &p.video_enabled, &p.direct_peers)
+                                })
+                                != Some((
+                                    &participant.muted,
+                                    &participant.deafened,
+                                    &participant.video_enabled,
+                                    &participant.direct_peers,
+                                ))
+                            {
+                                changed = true;
+                            }
+                            calls.upsert_participant(&conversation_id, participant);
+                        }
+                    }
+                    CallSignalAction::QueryState => {}
                 }
                 calls
                     .participants_for(&conversation_id)
@@ -1737,6 +1835,27 @@ fn handle_sync_request(
                     .map(CallParticipantWire::from)
                     .collect()
             };
+
+            // Propagate call roster updates to other connected call members so NAT-blocked peers
+            // discover each other and can exchange media through us as a relay.
+            if relay_roster_sync && active_participants.len() > 1 {
+                let notify_peers: Vec<PeerId> = active_participants
+                    .iter()
+                    .map(|p| p.device_peer_id)
+                    .filter(|pid| *pid != local_peer && *pid != peer && connected_peers.contains(pid))
+                    .collect();
+                for target in notify_peers {
+                    swarm.behaviour_mut().request_response.send_request(
+                        &target,
+                        SyncRequest::CallSignal {
+                            conversation_id: conversation_id.clone(),
+                            action: CallSignalAction::RosterSync {
+                                participants: active_participants.clone(),
+                            },
+                        },
+                    );
+                }
+            }
 
             if changed {
                 emit(
@@ -1756,146 +1875,34 @@ fn handle_sync_request(
             conversation_id,
             media_kind,
             sequence,
-            epoch: _,
+            epoch,
             key_id,
             nonce,
             salt,
             ciphertext,
         } => {
-            let in_this_call = {
-                let calls = shared.calls.lock().unwrap();
-                calls.active_conversation_id().as_ref() == Some(&conversation_id)
+            // Backward-compatible legacy fallback for peers still sending request-response packets.
+            let frame = MediaFrameWire {
+                conversation_id,
+                origin_peer_id: peer,
+                hop_count: 0,
+                max_hops: 0,
+                media_kind,
+                sequence,
+                epoch,
+                key_id,
+                nonce,
+                salt,
+                ciphertext,
             };
-            if in_this_call {
-                let aad = media_packet_aad(&conversation_id, &peer, &media_kind, sequence);
-                let decrypted = {
-                    let store = shared.store.lock().unwrap();
-                    let sender_uid = store.user_id_for_device(&peer);
-                    let plain = store.decrypt_media_frame(
-                        &conversation_id,
-                        &key_id,
-                        &nonce,
-                        &salt,
-                        &ciphertext,
-                        &aad,
-                    );
-                    (sender_uid, plain)
-                };
-
-                if let Err(err) = &decrypted.1 {
-                    tracing::debug!(
-                        "Media decrypt failed from {peer} in {conversation_id}: {err}; requesting key {}",
-                        key_id.short()
-                    );
-                    let my_kem = shared
-                        .store
-                        .lock()
-                        .unwrap()
-                        .device_hybrid_kem_public_key()
-                        .clone();
-                    swarm.behaviour_mut().request_response.send_request(
-                        &peer,
-                        SyncRequest::RequestConversationKey {
-                            conversation_id: conversation_id.clone(),
-                            key_id,
-                            requester_kem_public: Some(my_kem),
-                        },
-                    );
-                } else if let (Some(sender_uid), Ok(plaintext)) = decrypted {
-                    match media_kind {
-                        EncryptedMediaKind::AudioMulaw { sample_rate_hz } => {
-                            let pcm = decode_mulaw_f32(&plaintext);
-                            // Compute remote peer's audio level for visual speaking indicator.
-                            let rms = if pcm.is_empty() {
-                                0.0f32
-                            } else {
-                                (pcm.iter().map(|s| s * s).sum::<f32>() / pcm.len() as f32).sqrt()
-                            };
-                            let db = if rms > 1e-6 {
-                                20.0 * rms.log10()
-                            } else {
-                                -96.0
-                            };
-                            let level =
-                                (((db + 60.0) / 60.0).clamp(0.0, 1.0) * 100.0).round() as u8;
-                            let speaking = level >= 15;
-
-                            shared.audio_mixer.lock().unwrap().push_peer_audio(
-                                peer,
-                                &pcm,
-                                sample_rate_hz,
-                            );
-
-                            {
-                                let mut calls = shared.calls.lock().unwrap();
-                                if let Some(session) = &mut calls.active_session {
-                                    if session.conversation_id == conversation_id {
-                                        session.rx_audio_packets =
-                                            session.rx_audio_packets.saturating_add(1);
-                                    }
-                                }
-                                if let Some(p) = calls
-                                    .rosters
-                                    .get_mut(&conversation_id)
-                                    .and_then(|m| m.get_mut(&peer))
-                                {
-                                    p.speaking = speaking;
-                                    p.audio_level = level;
-                                    p.last_seen_ms = now_ms();
-                                }
-                            }
-                            emit(
-                                shared,
-                                ToApp::AudioFrameReceived {
-                                    conversation_id,
-                                    sender_user_id: sender_uid,
-                                    sample_rate_hz,
-                                    mulaw_bytes: plaintext,
-                                },
-                            );
-                        }
-                        EncryptedMediaKind::VideoRgb { width, height }
-                        | EncryptedMediaKind::VideoJpeg { width, height } => {
-                            let frame_opt = match media_kind {
-                                EncryptedMediaKind::VideoJpeg { .. } => {
-                                    decode_video_frame_jpeg(&plaintext)
-                                }
-                                _ => {
-                                    let f = VideoFrame {
-                                        width,
-                                        height,
-                                        rgb: plaintext,
-                                    };
-                                    f.is_valid().then_some(f)
-                                }
-                            };
-                            if let Some(frame) = frame_opt {
-                                {
-                                    let mut calls = shared.calls.lock().unwrap();
-                                    if let Some(session) = &mut calls.active_session {
-                                        if session.conversation_id == conversation_id {
-                                            session.rx_video_frames =
-                                                session.rx_video_frames.saturating_add(1);
-                                            session
-                                                .remote_video_frames
-                                                .insert(sender_uid.clone(), frame);
-                                        }
-                                    }
-                                    if let Some(p) = calls
-                                        .rosters
-                                        .get_mut(&conversation_id)
-                                        .and_then(|m| m.get_mut(&peer))
-                                    {
-                                        p.video_enabled = true;
-                                        p.last_seen_ms = now_ms();
-                                    }
-                                }
-                                emit(shared, ToApp::CallMediaUpdated { conversation_id });
-                            }
-                        }
-                    }
-                }
-            }
+            handle_incoming_media_frame(
+                swarm,
+                shared,
+                connected_peers,
+                media_router,
+                peer,
+                frame,
+            );
             SyncResponse::MediaAck
         }
         SyncRequest::StoreMailboxEnvelope { envelope } => {
@@ -1912,6 +1919,243 @@ fn handle_sync_request(
         .behaviour_mut()
         .request_response
         .send_response(channel, response);
+}
+
+/// Unified inbound handler for persistent binary media streams (`/streuen/media-audio/0.1.0` &
+/// `/streuen/media-video/0.1.0`) and legacy `EncryptedMediaPacket` fallback.
+///
+/// Enforces:
+/// 1. Loop-free O(1) sequence deduplication and video freshness ordering (`MediaRelayRouter`).
+/// 2. Zero-decryption E2EE peer-relayed forwarding to call members not directly reachable by origin.
+/// 3. End-to-end AES-256-GCM decryption bound to `origin_peer_id` in AAD.
+/// 4. Sequence-ordered adaptive jitter buffering for voice and live video frame delivery.
+fn handle_incoming_media_frame(
+    swarm: &mut Swarm<behaviour::ChatBehaviour>,
+    shared: &SharedSwarmState,
+    connected_peers: &HashSet<PeerId>,
+    media_router: &mut MediaRelayRouter,
+    from_peer: PeerId,
+    frame: MediaFrameWire,
+) {
+    let local_peer = shared.store.lock().unwrap().device_peer_id();
+    if frame.origin_peer_id == local_peer {
+        return;
+    }
+
+    // 1. Loop-free deduplication & video sequence freshness check.
+    let decision = media_router.accept_and_order(
+        &frame.conversation_id,
+        frame.origin_peer_id,
+        frame.lane(),
+        frame.sequence,
+    );
+    if decision != PacketOrderDecision::Accept {
+        return;
+    }
+
+    // 2. Inspect call roster: verify origin is an authorized member of this call and compute relay targets.
+    let (in_this_call, origin_authorized, relay_targets, roster_uid) = {
+        let calls = shared.calls.lock().unwrap();
+        let in_call = calls.active_conversation_id().as_ref() == Some(&frame.conversation_id);
+        let roster = calls.participants_for(&frame.conversation_id);
+        let roster_uid = calls.participant_user_id(&frame.conversation_id, &frame.origin_peer_id);
+        let origin_in_roster = roster_uid.is_some();
+        let targets = if origin_in_roster && frame.hop_count < frame.max_hops {
+            MediaRelayRouter::select_relay_targets(
+                frame.origin_peer_id,
+                from_peer,
+                local_peer,
+                frame.hop_count,
+                frame.max_hops,
+                connected_peers,
+                &roster,
+            )
+        } else {
+            Vec::new()
+        };
+        (in_call, origin_in_roster, targets, roster_uid)
+    };
+
+    // Also allow packets from verified channel members whose device is in our IdentityChain store.
+    let known_store_uid = shared
+        .store
+        .lock()
+        .unwrap()
+        .user_id_for_device(&frame.origin_peer_id);
+    if !origin_authorized && known_store_uid.is_none() {
+        return;
+    }
+
+    // 3. Peer-relayed E2EE forwarding (no decryption/re-encoding required!).
+    if !relay_targets.is_empty() {
+        let mut forwarded = frame.clone();
+        forwarded.hop_count = forwarded.hop_count.saturating_add(1);
+        swarm
+            .behaviour_mut()
+            .media_stream
+            .send_frame_to_peers(&relay_targets, &forwarded);
+
+        let mut calls = shared.calls.lock().unwrap();
+        if let Some(session) = &mut calls.active_session {
+            if session.conversation_id == frame.conversation_id {
+                session.relayed_tx_packets = session
+                    .relayed_tx_packets
+                    .saturating_add(relay_targets.len() as u64);
+            }
+        }
+    }
+
+    if !in_this_call {
+        return;
+    }
+
+    // 4. End-to-end AES-256-GCM decryption using `origin_peer_id` bound into AAD.
+    let aad = media_packet_aad(
+        &frame.conversation_id,
+        &frame.origin_peer_id,
+        &frame.media_kind,
+        frame.sequence,
+    );
+    let decrypted = {
+        let store = shared.store.lock().unwrap();
+        store.decrypt_media_frame(
+            &frame.conversation_id,
+            &frame.key_id,
+            &frame.nonce,
+            &frame.salt,
+            &frame.ciphertext,
+            &aad,
+        )
+    };
+
+    if let Err(err) = &decrypted {
+        tracing::debug!(
+            "Media decrypt failed from origin={} via={} in {}: {err}; requesting key {}",
+            frame.origin_peer_id,
+            from_peer,
+            frame.conversation_id,
+            frame.key_id.short()
+        );
+        let my_kem = shared
+            .store
+            .lock()
+            .unwrap()
+            .device_hybrid_kem_public_key()
+            .clone();
+        swarm.behaviour_mut().request_response.send_request(
+            &from_peer,
+            SyncRequest::RequestConversationKey {
+                conversation_id: frame.conversation_id.clone(),
+                key_id: frame.key_id,
+                requester_kem_public: Some(my_kem),
+            },
+        );
+        return;
+    }
+
+    let sender_uid = known_store_uid.or(roster_uid);
+    let (Some(sender_uid), Ok(plaintext)) = (sender_uid, decrypted) else {
+        return;
+    };
+
+    let was_relayed = frame.hop_count > 0;
+    let origin_peer = frame.origin_peer_id;
+    let conversation_id = frame.conversation_id;
+
+    match frame.media_kind {
+        EncryptedMediaKind::AudioMulaw { sample_rate_hz } => {
+            let pcm = decode_mulaw_f32(&plaintext);
+            let rms = if pcm.is_empty() {
+                0.0f32
+            } else {
+                (pcm.iter().map(|s| s * s).sum::<f32>() / pcm.len() as f32).sqrt()
+            };
+            let db = if rms > 1e-6 {
+                20.0 * rms.log10()
+            } else {
+                -96.0
+            };
+            let level = (((db + 60.0) / 60.0).clamp(0.0, 1.0) * 100.0).round() as u8;
+            let speaking = level >= 15;
+
+            shared
+                .audio_mixer
+                .lock()
+                .unwrap()
+                .push_peer_audio_sequenced(origin_peer, frame.sequence, &pcm, sample_rate_hz);
+
+            {
+                let mut calls = shared.calls.lock().unwrap();
+                if let Some(session) = &mut calls.active_session {
+                    if session.conversation_id == conversation_id {
+                        session.rx_audio_packets = session.rx_audio_packets.saturating_add(1);
+                        if was_relayed {
+                            session.relayed_rx_packets =
+                                session.relayed_rx_packets.saturating_add(1);
+                        }
+                    }
+                }
+                if let Some(p) = calls
+                    .rosters
+                    .get_mut(&conversation_id)
+                    .and_then(|m| m.get_mut(&origin_peer))
+                {
+                    p.speaking = speaking;
+                    p.audio_level = level;
+                    p.last_seen_ms = now_ms();
+                }
+            }
+            emit(
+                shared,
+                ToApp::AudioFrameReceived {
+                    conversation_id,
+                    sender_user_id: sender_uid,
+                    sample_rate_hz,
+                    mulaw_bytes: plaintext,
+                },
+            );
+        }
+        EncryptedMediaKind::VideoRgb { width, height }
+        | EncryptedMediaKind::VideoJpeg { width, height } => {
+            let video_opt = match frame.media_kind {
+                EncryptedMediaKind::VideoJpeg { .. } => decode_video_frame_jpeg(&plaintext),
+                _ => {
+                    let f = VideoFrame {
+                        width,
+                        height,
+                        rgb: plaintext,
+                    };
+                    f.is_valid().then_some(f)
+                }
+            };
+            if let Some(video_frame) = video_opt {
+                {
+                    let mut calls = shared.calls.lock().unwrap();
+                    if let Some(session) = &mut calls.active_session {
+                        if session.conversation_id == conversation_id {
+                            session.rx_video_frames = session.rx_video_frames.saturating_add(1);
+                            if was_relayed {
+                                session.relayed_rx_packets =
+                                    session.relayed_rx_packets.saturating_add(1);
+                            }
+                            session
+                                .remote_video_frames
+                                .insert(sender_uid.clone(), video_frame);
+                        }
+                    }
+                    if let Some(p) = calls
+                        .rosters
+                        .get_mut(&conversation_id)
+                        .and_then(|m| m.get_mut(&origin_peer))
+                    {
+                        p.video_enabled = true;
+                        p.last_seen_ms = now_ms();
+                    }
+                }
+                emit(shared, ToApp::CallMediaUpdated { conversation_id });
+            }
+        }
+    }
 }
 
 fn handle_sync_response(

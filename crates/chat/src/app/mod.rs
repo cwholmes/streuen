@@ -491,6 +491,8 @@ impl ChatApp {
                 rx_audio_packets: 0,
                 tx_video_frames: 0,
                 rx_video_frames: 0,
+                relayed_tx_packets: 0,
+                relayed_rx_packets: 0,
                 audio_seq: 0,
                 video_seq: 0,
             });
@@ -507,6 +509,7 @@ impl ChatApp {
                     audio_level: 0,
                     joined_at_ms: ts,
                     last_seen_ms: ts,
+                    direct_peers: Vec::new(),
                 },
             );
         }
@@ -520,6 +523,7 @@ impl ChatApp {
                 muted,
                 deafened,
                 video_enabled,
+                direct_peers: Vec::new(),
             },
         });
         let _ = self.app_tx.unbounded_send(ToApp::CallParticipantsUpdated {
@@ -607,6 +611,7 @@ impl ChatApp {
                 video_enabled: updated.3,
                 speaking: false,
                 audio_level: 0,
+                direct_peers: Vec::new(),
             },
         });
         let _ = self.app_tx.unbounded_send(ToApp::CallParticipantsUpdated {
@@ -653,6 +658,7 @@ impl ChatApp {
                 video_enabled: updated.3,
                 speaking: updated.4,
                 audio_level: updated.5,
+                direct_peers: Vec::new(),
             },
         });
         let _ = self.app_tx.unbounded_send(ToApp::CallParticipantsUpdated {
@@ -707,6 +713,7 @@ impl ChatApp {
                 video_enabled: updated.3,
                 speaking: updated.4,
                 audio_level: updated.5,
+                direct_peers: Vec::new(),
             },
         });
         let _ = self.app_tx.unbounded_send(ToApp::CallParticipantsUpdated {
@@ -919,6 +926,7 @@ impl ChatApp {
                                     video_enabled: v,
                                     speaking,
                                     audio_level: level,
+                                    direct_peers: Vec::new(),
                                 },
                             });
                         }

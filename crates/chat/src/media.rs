@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{
     Arc, Mutex,
@@ -7,7 +7,10 @@ use std::sync::{
 
 use libp2p::PeerId;
 use serde::{Deserialize, Serialize};
-use streuen_storage::MediaSettings;
+use streuen_storage::{MediaSettings, now_ms};
+
+/// Duration of each captured/transmitted voice frame in milliseconds (20 ms = 50 pkt/s).
+pub const AUDIO_FRAME_DURATION_MS: usize = 20;
 
 use crate::call::VideoFrame;
 
@@ -251,11 +254,11 @@ impl AudioCaptureDsp {
         };
         let level = (((db + 60.0) / 60.0).clamp(0.0, 1.0) * 100.0).round() as u8;
 
-        // 6. Voice Activity Detection (with ~320ms hangover = 8 x 40ms frames)
+        // 6. Voice Activity Detection (with ~320ms hangover = 16 x 20ms frames)
         let threshold = settings.vad_threshold_db as f32;
         let above_gate = db >= threshold;
         if above_gate {
-            self.vad_hangover_frames = 8;
+            self.vad_hangover_frames = 16;
         } else if self.vad_hangover_frames > 0 {
             self.vad_hangover_frames -= 1;
         }
@@ -291,14 +294,286 @@ impl AudioCaptureDsp {
 }
 
 // ============================================================================
-// Multi-Participant Audio Playback Mixer (Native + WASM)
+// Multi-Participant Adaptive Jitter Buffer & Audio Playback Mixer (Native + WASM)
 // ============================================================================
 
-/// Bounded per-peer jitter queue mixer for real-time speaker playback.
+/// Default minimum pre-buffering delay (in ms) before starting playout of a sequenced network peer.
+/// 40 ms = two 20 ms voice frames, absorbing minor packet jitter without noticeable latency.
+pub const DEFAULT_JITTER_MIN_DELAY_MS: u32 = 40;
+/// Maximum adaptive target jitter delay (in ms) under heavy network jitter.
+pub const DEFAULT_JITTER_MAX_DELAY_MS: u32 = 160;
+/// Maximum buffered audio per peer before dropping oldest frames to prevent latency drift.
+pub const DEFAULT_JITTER_MAX_BUFFER_MS: u32 = 260;
+
+/// Diagnostic snapshot of a remote peer's adaptive jitter buffer.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct JitterBufferStats {
+    /// Current EWMA inter-arrival jitter estimate (milliseconds).
+    pub jitter_ms: f32,
+    /// Current adaptive target playout delay (milliseconds).
+    pub target_delay_ms: u32,
+    /// Number of complete frames currently queued awaiting playout.
+    pub queued_frames: usize,
+    /// Number of late/stale packets dropped after their playout slot passed.
+    pub dropped_late: u64,
+    /// Number of packets concealed via PLC due to underrun or missing sequence.
+    pub concealed_frames: u64,
+}
+
+/// Per-peer sequence-ordered adaptive jitter buffer with smooth Packet Loss Concealment (PLC).
+struct PeerJitterBuffer {
+    /// Sequenced incoming frames waiting to be drained into `playout`.
+    ordered_frames: BTreeMap<u64, Vec<f32>>,
+    /// Active sample stream currently being mixed to the speaker.
+    playout: VecDeque<f32>,
+    /// Last played frame tail (used for smooth exponential fade-out PLC on packet loss).
+    last_frame: Vec<f32>,
+    /// Next expected sequence number for strictly ordered playout.
+    next_play_seq: Option<u64>,
+    /// Synthetic sequence counter used by unsequenced `push_peer_audio` callers (e.g., local loopback).
+    synthetic_seq: u64,
+    /// Whether this peer requires priming to `target_delay_ms` before starting playback.
+    priming: bool,
+    /// True for sequenced network streams; false for local 0-delay loopback.
+    adaptive_priming: bool,
+    /// Consecutive PLC underrun ticks while in Playing state.
+    consecutive_plc_frames: u8,
+    /// Last arrival wall-clock timestamp (ms) & sequence for RFC 3550 jitter EWMA.
+    last_arrival_ms: Option<u64>,
+    last_arrival_seq: Option<u64>,
+    jitter_ms: f32,
+    target_delay_ms: u32,
+    dropped_late: u64,
+    concealed_frames: u64,
+}
+
+impl PeerJitterBuffer {
+    fn new(adaptive_priming: bool) -> Self {
+        Self {
+            ordered_frames: BTreeMap::new(),
+            playout: VecDeque::new(),
+            last_frame: Vec::new(),
+            next_play_seq: None,
+            synthetic_seq: 0,
+            priming: adaptive_priming,
+            adaptive_priming,
+            consecutive_plc_frames: 0,
+            last_arrival_ms: None,
+            last_arrival_seq: None,
+            jitter_ms: 0.0,
+            target_delay_ms: if adaptive_priming {
+                DEFAULT_JITTER_MIN_DELAY_MS
+            } else {
+                0
+            },
+            dropped_late: 0,
+            concealed_frames: 0,
+        }
+    }
+
+    fn buffered_samples(&self) -> usize {
+        let queued: usize = self.ordered_frames.values().map(|f| f.len()).sum();
+        self.playout.len() + queued
+    }
+
+    fn push_sequenced(
+        &mut self,
+        sequence: u64,
+        samples: Vec<f32>,
+        output_sample_rate: u32,
+        arrival_ms: u64,
+    ) {
+        if samples.is_empty() {
+            return;
+        }
+
+        // Update RFC 3550 EWMA jitter estimate for sequenced network packets.
+        if self.adaptive_priming {
+            if let (Some(prev_ms), Some(prev_seq)) = (self.last_arrival_ms, self.last_arrival_seq) {
+                if sequence > prev_seq {
+                    let expected_delta_ms =
+                        (sequence - prev_seq) as f32 * AUDIO_FRAME_DURATION_MS as f32;
+                    let actual_delta_ms = arrival_ms.saturating_sub(prev_ms) as f32;
+                    let transit_diff = (actual_delta_ms - expected_delta_ms).abs();
+                    // Cap single-packet spikes (e.g., VAD silence gap) so silence pauses don't inflate jitter.
+                    if actual_delta_ms < 250.0 {
+                        self.jitter_ms += (transit_diff - self.jitter_ms) / 16.0;
+                        let adaptive = (DEFAULT_JITTER_MIN_DELAY_MS as f32
+                            + self.jitter_ms * 2.5)
+                            .round() as u32;
+                        self.target_delay_ms = adaptive
+                            .clamp(DEFAULT_JITTER_MIN_DELAY_MS, DEFAULT_JITTER_MAX_DELAY_MS);
+                    }
+                }
+            }
+            self.last_arrival_ms = Some(arrival_ms);
+            self.last_arrival_seq = Some(sequence);
+        }
+
+        // Drop packets that arrived after their sequence slot was already played.
+        if let Some(next_seq) = self.next_play_seq {
+            if sequence < next_seq {
+                // Handle sender restart/sequence reset gracefully if jump is huge (> 1000 packets).
+                if next_seq - sequence > 1000 {
+                    self.ordered_frames.clear();
+                    self.next_play_seq = Some(sequence);
+                    self.priming = self.adaptive_priming;
+                } else {
+                    self.dropped_late = self.dropped_late.saturating_add(1);
+                    return;
+                }
+            }
+        } else {
+            self.next_play_seq = Some(sequence);
+        }
+
+        self.ordered_frames.insert(sequence, samples);
+
+        // Drift catch-up: keep total buffered audio bounded to DEFAULT_JITTER_MAX_BUFFER_MS.
+        let max_samples =
+            (output_sample_rate as usize * DEFAULT_JITTER_MAX_BUFFER_MS as usize) / 1000;
+        while self.buffered_samples() > max_samples {
+            if let Some((&oldest_seq, _)) = self.ordered_frames.first_key_value() {
+                self.ordered_frames.remove(&oldest_seq);
+                if let Some(next) = self.next_play_seq {
+                    if next <= oldest_seq {
+                        self.next_play_seq = Some(oldest_seq.saturating_add(1));
+                    }
+                }
+            } else if !self.playout.is_empty() {
+                let excess = self.buffered_samples().saturating_sub(max_samples);
+                let drain = excess.min(self.playout.len());
+                self.playout.drain(..drain);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn pull_next_sample(&mut self, output_sample_rate: u32) -> Option<f32> {
+        if let Some(s) = self.playout.pop_front() {
+            return Some(s);
+        }
+
+        // If priming, wait until buffered samples reach target adaptive playout delay.
+        if self.priming {
+            let target_samples =
+                (output_sample_rate as usize * self.target_delay_ms as usize) / 1000;
+            if self.buffered_samples() < target_samples {
+                return None;
+            }
+            self.priming = false;
+            // Align next_play_seq to the earliest queued frame so we start smoothly.
+            if let Some((&first_seq, _)) = self.ordered_frames.first_key_value() {
+                self.next_play_seq = Some(first_seq);
+            }
+        }
+
+        // Try to pop the next strictly-ordered sequence frame.
+        if let Some(expected_seq) = self.next_play_seq {
+            if let Some(frame) = self.ordered_frames.remove(&expected_seq) {
+                self.next_play_seq = Some(expected_seq.saturating_add(1));
+                self.consecutive_plc_frames = 0;
+                self.last_frame = frame.clone();
+                self.playout.extend(frame);
+                return self.playout.pop_front();
+            }
+
+            // Missing packet gap: if newer frames are already waiting behind this gap,
+            // synthesize a smooth attenuated PLC frame (1-2 frames max) then skip ahead.
+            if let Some((&earliest_avail, _)) = self.ordered_frames.first_key_value() {
+                if earliest_avail > expected_seq {
+                    let gap = earliest_avail - expected_seq;
+                    if gap <= 3 && !self.last_frame.is_empty() && self.consecutive_plc_frames < 2 {
+                        self.next_play_seq = Some(expected_seq.saturating_add(1));
+                        self.consecutive_plc_frames += 1;
+                        self.concealed_frames = self.concealed_frames.saturating_add(1);
+                        let plc = synthesize_plc_frame(&self.last_frame, self.consecutive_plc_frames);
+                        self.playout.extend(plc);
+                        return self.playout.pop_front();
+                    } else {
+                        // Large gap (e.g., VAD silence pause): jump directly to next available frame.
+                        if let Some(frame) = self.ordered_frames.remove(&earliest_avail) {
+                            self.next_play_seq = Some(earliest_avail.saturating_add(1));
+                            self.consecutive_plc_frames = 0;
+                            self.last_frame = frame.clone();
+                            self.playout.extend(frame);
+                            return self.playout.pop_front();
+                        }
+                    }
+                }
+            }
+        }
+
+        // Buffer ran dry: emit one short smooth fade-out tail to prevent an audible click,
+        // then return to priming mode for the next talkspurt.
+        if !self.last_frame.is_empty() && self.consecutive_plc_frames == 0 {
+            self.consecutive_plc_frames = 1;
+            self.concealed_frames = self.concealed_frames.saturating_add(1);
+            let fade_len = (self.last_frame.len() / 2).max(16).min(self.last_frame.len());
+            for (i, &s) in self.last_frame[..fade_len].iter().enumerate() {
+                let ramp = 1.0 - (i as f32 / fade_len as f32);
+                self.playout.push_back(s * ramp * 0.5);
+            }
+            self.last_frame.clear();
+            return self.playout.pop_front();
+        }
+
+        if self.adaptive_priming {
+            self.priming = true;
+            self.next_play_seq = None;
+        }
+        None
+    }
+
+    fn drain_silent(&mut self, samples: usize) {
+        let mut remaining = samples;
+        let from_playout = remaining.min(self.playout.len());
+        self.playout.drain(..from_playout);
+        remaining -= from_playout;
+        while remaining > 0 {
+            let Some((&first_seq, _)) = self.ordered_frames.first_key_value() else {
+                break;
+            };
+            if let Some(frame) = self.ordered_frames.remove(&first_seq) {
+                self.next_play_seq = Some(first_seq.saturating_add(1));
+                remaining = remaining.saturating_sub(frame.len());
+            }
+        }
+    }
+
+    fn is_idle(&self) -> bool {
+        self.playout.is_empty() && self.ordered_frames.is_empty() && self.last_frame.is_empty()
+    }
+
+    fn stats(&self) -> JitterBufferStats {
+        JitterBufferStats {
+            jitter_ms: self.jitter_ms,
+            target_delay_ms: self.target_delay_ms,
+            queued_frames: self.ordered_frames.len(),
+            dropped_late: self.dropped_late,
+            concealed_frames: self.concealed_frames,
+        }
+    }
+}
+
+/// Produce a smoothly attenuated PLC replacement frame from the previous frame to mask packet loss.
+fn synthesize_plc_frame(prev: &[f32], loss_streak: u8) -> Vec<f32> {
+    let base_atten = if loss_streak <= 1 { 0.65 } else { 0.30 };
+    let len = prev.len().max(1);
+    prev.iter()
+        .enumerate()
+        .map(|(i, &s)| {
+            let decay = 1.0 - 0.35 * (i as f32 / len as f32);
+            s * base_atten * decay
+        })
+        .collect()
+}
+
+/// Multi-peer audio mixer backed by per-peer sequence-ordered adaptive jitter buffers.
 pub struct AudioMixer {
     output_sample_rate: u32,
-    queues: HashMap<PeerId, VecDeque<f32>>,
-    max_queue_samples: usize,
+    peers: HashMap<PeerId, PeerJitterBuffer>,
     last_playback_rms: f32,
 }
 
@@ -307,38 +582,60 @@ impl AudioMixer {
         let rate = output_sample_rate.max(8_000);
         Self {
             output_sample_rate: rate,
-            queues: HashMap::new(),
-            // Keep at most ~350 ms buffered per remote peer to keep call latency tight.
-            max_queue_samples: (rate as usize * 35) / 100,
+            peers: HashMap::new(),
             last_playback_rms: 0.0,
         }
     }
 
     pub fn set_output_sample_rate(&mut self, rate: u32) {
-        let rate = rate.max(8_000);
-        self.output_sample_rate = rate;
-        self.max_queue_samples = (rate as usize * 35) / 100;
+        self.output_sample_rate = rate.max(8_000);
     }
 
-    /// Push decoded remote mono samples (at `src_rate` Hz) into that peer's playback queue.
+    /// Push unsequenced mono samples (e.g., local microphone loopback or legacy callers)
+    /// for immediate 0-delay playout.
     pub fn push_peer_audio(&mut self, peer: PeerId, samples: &[f32], src_rate: u32) {
         if samples.is_empty() {
             return;
         }
         let resampled = resample_mono(samples, src_rate, self.output_sample_rate);
-        let queue = self.queues.entry(peer).or_default();
-        queue.extend(resampled);
-        while queue.len() > self.max_queue_samples {
-            queue.pop_front();
+        let buf = self
+            .peers
+            .entry(peer)
+            .or_insert_with(|| PeerJitterBuffer::new(false));
+        buf.synthetic_seq = buf.synthetic_seq.wrapping_add(1);
+        let seq = buf.synthetic_seq;
+        buf.push_sequenced(seq, resampled, self.output_sample_rate, now_ms());
+    }
+
+    /// Push a sequenced remote voice frame into that peer's adaptive jitter buffer.
+    pub fn push_peer_audio_sequenced(
+        &mut self,
+        peer: PeerId,
+        sequence: u64,
+        samples: &[f32],
+        src_rate: u32,
+    ) {
+        if samples.is_empty() {
+            return;
         }
+        let resampled = resample_mono(samples, src_rate, self.output_sample_rate);
+        let buf = self
+            .peers
+            .entry(peer)
+            .or_insert_with(|| PeerJitterBuffer::new(true));
+        buf.push_sequenced(sequence, resampled, self.output_sample_rate, now_ms());
+    }
+
+    pub fn jitter_stats_for(&self, peer: &PeerId) -> Option<JitterBufferStats> {
+        self.peers.get(peer).map(|b| b.stats())
     }
 
     pub fn remove_peer(&mut self, peer: &PeerId) {
-        self.queues.remove(peer);
+        self.peers.remove(peer);
     }
 
     pub fn clear(&mut self) {
-        self.queues.clear();
+        self.peers.clear();
         self.last_playback_rms = 0.0;
     }
 
@@ -359,10 +656,8 @@ impl AudioMixer {
         let frames = out.len() / ch;
         if deafened || frames == 0 {
             out.fill(0.0);
-            // Still drain queues so audio doesn't pile up stale while deafened.
-            for q in self.queues.values_mut() {
-                let drain = frames.min(q.len());
-                q.drain(..drain);
+            for buf in self.peers.values_mut() {
+                buf.drain_silent(frames);
             }
             self.last_playback_rms = 0.0;
             return;
@@ -370,11 +665,12 @@ impl AudioMixer {
 
         let gain = output_volume as f32 / 100.0;
         let mut sum_sq = 0.0f32;
+        let rate = self.output_sample_rate;
 
         for f in 0..frames {
             let mut mixed = 0.0f32;
-            for q in self.queues.values_mut() {
-                if let Some(s) = q.pop_front() {
+            for buf in self.peers.values_mut() {
+                if let Some(s) = buf.pull_next_sample(rate) {
                     mixed += s;
                 }
             }
@@ -386,7 +682,9 @@ impl AudioMixer {
             }
         }
 
-        self.queues.retain(|_, q| !q.is_empty());
+        // Retain peers that still hold audio or active jitter telemetry; drop completely idle local queues.
+        self.peers
+            .retain(|_, buf| buf.adaptive_priming || !buf.is_idle());
         self.last_playback_rms = (sum_sq / frames as f32).sqrt();
     }
 }
@@ -1375,8 +1673,8 @@ mod native_impl {
                             let cur_settings = settings_cb.lock().unwrap().clone();
                             let target_rate = cur_settings.sample_rate_hz;
                             let resampled = resample_mono(mono, hw_rate, target_rate);
-                            // 40 ms voice frames (25 pkt/s) keep P2P request/response overhead low.
-                            let frame_samples = ((target_rate as usize) * 40) / 1000;
+                            // 20 ms voice frames (50 pkt/s) streamed over persistent media substreams for low latency.
+                            let frame_samples = ((target_rate as usize) * AUDIO_FRAME_DURATION_MS) / 1000;
 
                             let mut buf = accum.lock().unwrap();
                             buf.extend_from_slice(&resampled);

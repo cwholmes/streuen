@@ -798,11 +798,19 @@ fn render_call_info_and_roster(
             ),
         ]));
     }
+    let relay_suffix = if call.relayed_tx_packets > 0 || call.relayed_rx_packets > 0 {
+        format!(
+            " · Relay {}/{}",
+            call.relayed_tx_packets, call.relayed_rx_packets
+        )
+    } else {
+        String::new()
+    };
     lines.push(Line::from(vec![
         Span::styled("  Stream:  ", Style::default().fg(Color::DarkGray)),
         Span::styled(
             format!(
-                "TX/RX Audio {}/{} · Video {}/{}",
+                "TX/RX Audio {}/{} · Video {}/{}{relay_suffix}",
                 call.tx_audio_packets,
                 call.rx_audio_packets,
                 call.tx_video_frames,

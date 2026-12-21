@@ -1,8 +1,24 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use libp2p::PeerId;
 use serde::{Deserialize, Serialize};
-use streuen_storage::{ChannelKind, ConversationId, UserId, now_ms};
+use streuen_storage::{ChannelKind, ContentHash, ConversationId, UserId, now_ms};
+
+/// Default maximum relay hops for peer-forwarded call media packets (`0` = direct only).
+pub const DEFAULT_MEDIA_MAX_HOPS: u8 = 2;
+
+/// Maximum binary media frame payload size accepted over persistent media streams (2 MiB).
+pub const MAX_MEDIA_WIRE_FRAME_BYTES: usize = 2 * 1024 * 1024;
+
+/// Binary framing format version for `/streuen/media-audio/0.1.0` and `/streuen/media-video/0.1.0`.
+const MEDIA_WIRE_VERSION: u8 = 1;
+
+/// Independent transport lane separating voice from video to eliminate head-of-line blocking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum MediaLane {
+    Audio,
+    Video,
+}
 
 /// Wire-level call signaling action sent between channel peers over `/streuen/sync/0.1.0`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -11,6 +27,9 @@ pub enum CallSignalAction {
         muted: bool,
         deafened: bool,
         video_enabled: bool,
+        /// Subset of call peers this device is directly connected to (enables topology-aware relaying).
+        #[serde(default)]
+        direct_peers: Vec<PeerId>,
     },
     Leave,
     StateUpdate {
@@ -19,11 +38,19 @@ pub enum CallSignalAction {
         video_enabled: bool,
         speaking: bool,
         audio_level: u8,
+        /// Updated subset of call peers this device is directly connected to.
+        #[serde(default)]
+        direct_peers: Vec<PeerId>,
     },
     QueryState,
+    /// Relayed call roster synchronization pushed by an intermediate call member so NAT-blocked
+    /// participants discover peers reachable via relay hops.
+    RosterSync {
+        participants: Vec<CallParticipantWire>,
+    },
 }
 
-/// Media payload descriptor for an E2EE `EncryptedMediaPacket`.
+/// Media payload descriptor for an E2EE `MediaFrameWire` / `EncryptedMediaPacket`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EncryptedMediaKind {
     /// 8-bit G.711 μ-law compressed mono voice audio at `sample_rate_hz`.
@@ -32,6 +59,165 @@ pub enum EncryptedMediaKind {
     VideoRgb { width: u16, height: u16 },
     /// JPEG-compressed RGB video frame for crisp, bandwidth-efficient P2P video calls.
     VideoJpeg { width: u16, height: u16 },
+}
+
+impl EncryptedMediaKind {
+    pub fn lane(&self) -> MediaLane {
+        match self {
+            Self::AudioMulaw { .. } => MediaLane::Audio,
+            Self::VideoRgb { .. } | Self::VideoJpeg { .. } => MediaLane::Video,
+        }
+    }
+}
+
+/// Binary-framed, end-to-end encrypted real-time media packet transmitted over persistent
+/// `/streuen/media-audio/0.1.0` and `/streuen/media-video/0.1.0` substreams.
+///
+/// The ciphertext is authenticated with AES-256-GCM + HKDF-SHA512 using AAD bound to
+/// `(conversation_id, origin_peer_id, media_kind, sequence)`. Intermediate call members
+/// forwarding the frame increment `hop_count` without decrypting or re-encoding `ciphertext`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MediaFrameWire {
+    pub conversation_id: ConversationId,
+    /// Original authoring device PeerId (bound into AES-256-GCM AAD).
+    pub origin_peer_id: PeerId,
+    /// Relay hops traversed so far (`0` = direct from origin).
+    pub hop_count: u8,
+    /// Maximum relay hops permitted (`DEFAULT_MEDIA_MAX_HOPS` = 2).
+    pub max_hops: u8,
+    pub media_kind: EncryptedMediaKind,
+    pub sequence: u64,
+    pub epoch: u64,
+    pub key_id: ContentHash,
+    pub nonce: [u8; 12],
+    pub salt: [u8; 16],
+    pub ciphertext: Vec<u8>,
+}
+
+impl MediaFrameWire {
+    pub fn lane(&self) -> MediaLane {
+        self.media_kind.lane()
+    }
+
+    /// Encode this frame into a compact big-endian binary payload (without outer length prefix).
+    pub fn encode_binary(&self) -> Result<Vec<u8>, String> {
+        let conv_bytes = self.conversation_id.as_str().as_bytes();
+        let peer_bytes = self.origin_peer_id.to_bytes();
+        if conv_bytes.len() > u16::MAX as usize || peer_bytes.len() > u16::MAX as usize {
+            return Err("media frame header field too large".to_string());
+        }
+        if self.ciphertext.len() > MAX_MEDIA_WIRE_FRAME_BYTES {
+            return Err("media frame ciphertext exceeds maximum size".to_string());
+        }
+
+        let mut buf = Vec::with_capacity(
+            1 + 5 + 2 + 16 + 32 + 12 + 16 + 2 + conv_bytes.len() + 2 + peer_bytes.len() + 4
+                + self.ciphertext.len(),
+        );
+        buf.push(MEDIA_WIRE_VERSION);
+        match self.media_kind {
+            EncryptedMediaKind::AudioMulaw { sample_rate_hz } => {
+                buf.push(0u8);
+                buf.extend_from_slice(&sample_rate_hz.to_be_bytes());
+            }
+            EncryptedMediaKind::VideoRgb { width, height } => {
+                buf.push(1u8);
+                buf.extend_from_slice(&width.to_be_bytes());
+                buf.extend_from_slice(&height.to_be_bytes());
+            }
+            EncryptedMediaKind::VideoJpeg { width, height } => {
+                buf.push(2u8);
+                buf.extend_from_slice(&width.to_be_bytes());
+                buf.extend_from_slice(&height.to_be_bytes());
+            }
+        }
+        buf.push(self.hop_count);
+        buf.push(self.max_hops);
+        buf.extend_from_slice(&self.sequence.to_be_bytes());
+        buf.extend_from_slice(&self.epoch.to_be_bytes());
+        buf.extend_from_slice(self.key_id.as_bytes());
+        buf.extend_from_slice(&self.nonce);
+        buf.extend_from_slice(&self.salt);
+        buf.extend_from_slice(&(conv_bytes.len() as u16).to_be_bytes());
+        buf.extend_from_slice(conv_bytes);
+        buf.extend_from_slice(&(peer_bytes.len() as u16).to_be_bytes());
+        buf.extend_from_slice(&peer_bytes);
+        buf.extend_from_slice(&(self.ciphertext.len() as u32).to_be_bytes());
+        buf.extend_from_slice(&self.ciphertext);
+        Ok(buf)
+    }
+
+    /// Decode a compact binary payload produced by `encode_binary`.
+    pub fn decode_binary(data: &[u8]) -> Result<Self, String> {
+        let mut cursor = 0usize;
+        let read_exact = |cur: &mut usize, n: usize| -> Result<&[u8], String> {
+            if cur.saturating_add(n) > data.len() {
+                return Err("truncated media frame".to_string());
+            }
+            let slice = &data[*cur..*cur + n];
+            *cur += n;
+            Ok(slice)
+        };
+
+        let ver = read_exact(&mut cursor, 1)?[0];
+        if ver != MEDIA_WIRE_VERSION {
+            return Err(format!("unsupported media wire version {ver}"));
+        }
+        let kind_tag = read_exact(&mut cursor, 1)?[0];
+        let media_kind = match kind_tag {
+            0 => {
+                let sr = u32::from_be_bytes(read_exact(&mut cursor, 4)?.try_into().unwrap());
+                EncryptedMediaKind::AudioMulaw { sample_rate_hz: sr }
+            }
+            1 => {
+                let width = u16::from_be_bytes(read_exact(&mut cursor, 2)?.try_into().unwrap());
+                let height = u16::from_be_bytes(read_exact(&mut cursor, 2)?.try_into().unwrap());
+                EncryptedMediaKind::VideoRgb { width, height }
+            }
+            2 => {
+                let width = u16::from_be_bytes(read_exact(&mut cursor, 2)?.try_into().unwrap());
+                let height = u16::from_be_bytes(read_exact(&mut cursor, 2)?.try_into().unwrap());
+                EncryptedMediaKind::VideoJpeg { width, height }
+            }
+            other => return Err(format!("unknown media kind tag {other}")),
+        };
+        let hop_count = read_exact(&mut cursor, 1)?[0];
+        let max_hops = read_exact(&mut cursor, 1)?[0];
+        let sequence = u64::from_be_bytes(read_exact(&mut cursor, 8)?.try_into().unwrap());
+        let epoch = u64::from_be_bytes(read_exact(&mut cursor, 8)?.try_into().unwrap());
+        let key_id = ContentHash::from_bytes(read_exact(&mut cursor, 32)?.try_into().unwrap());
+        let nonce: [u8; 12] = read_exact(&mut cursor, 12)?.try_into().unwrap();
+        let salt: [u8; 16] = read_exact(&mut cursor, 16)?.try_into().unwrap();
+
+        let conv_len = u16::from_be_bytes(read_exact(&mut cursor, 2)?.try_into().unwrap()) as usize;
+        let conv_str = std::str::from_utf8(read_exact(&mut cursor, conv_len)?)
+            .map_err(|_| "invalid utf8 conversation_id".to_string())?;
+        let conversation_id = ConversationId::from(conv_str.to_string());
+
+        let peer_len = u16::from_be_bytes(read_exact(&mut cursor, 2)?.try_into().unwrap()) as usize;
+        let origin_peer_id = PeerId::from_bytes(read_exact(&mut cursor, peer_len)?)
+            .map_err(|_| "invalid origin_peer_id".to_string())?;
+
+        let ct_len = u32::from_be_bytes(read_exact(&mut cursor, 4)?.try_into().unwrap()) as usize;
+        if ct_len > MAX_MEDIA_WIRE_FRAME_BYTES {
+            return Err("media frame ciphertext exceeds limit".to_string());
+        }
+        let ciphertext = read_exact(&mut cursor, ct_len)?.to_vec();
+
+        Ok(Self {
+            conversation_id,
+            origin_peer_id,
+            hop_count,
+            max_hops,
+            media_kind,
+            sequence,
+            epoch,
+            key_id,
+            nonce,
+            salt,
+            ciphertext,
+        })
+    }
 }
 
 /// Wire-serializable snapshot of an active call participant.
@@ -46,6 +232,9 @@ pub struct CallParticipantWire {
     pub speaking: bool,
     pub audio_level: u8,
     pub joined_at_ms: u64,
+    /// Call peers directly connected to this participant (used to avoid redundant relaying).
+    #[serde(default)]
+    pub direct_peers: Vec<PeerId>,
 }
 
 /// Live participant inside a voice or video channel call.
@@ -61,6 +250,7 @@ pub struct CallParticipant {
     pub audio_level: u8,
     pub joined_at_ms: u64,
     pub last_seen_ms: u64,
+    pub direct_peers: Vec<PeerId>,
 }
 
 impl From<CallParticipant> for CallParticipantWire {
@@ -75,6 +265,7 @@ impl From<CallParticipant> for CallParticipantWire {
             speaking: p.speaking,
             audio_level: p.audio_level,
             joined_at_ms: p.joined_at_ms,
+            direct_peers: p.direct_peers,
         }
     }
 }
@@ -92,11 +283,12 @@ impl From<CallParticipantWire> for CallParticipant {
             audio_level: w.audio_level,
             joined_at_ms: w.joined_at_ms,
             last_seen_ms: now_ms(),
+            direct_peers: w.direct_peers,
         }
     }
 }
 
-/// Decoded RGB24 video frame ready for terminal half-block rendering or browser `<canvas>` blitting.
+/// Decoded RGB24 video frame ready for terminal half-block, GPUI `RenderImage`, or browser `<canvas>` rendering.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VideoFrame {
     pub width: u16,
@@ -149,6 +341,10 @@ pub struct ActiveCallSnapshot {
     pub rx_audio_packets: u64,
     pub tx_video_frames: u64,
     pub rx_video_frames: u64,
+    /// Encrypted packets forwarded by this node on behalf of other call members.
+    pub relayed_tx_packets: u64,
+    /// Encrypted packets received via an intermediate call-member relay (`hop_count > 0`).
+    pub relayed_rx_packets: u64,
 }
 
 /// Local active call session metadata stored inside `CallRegistry`.
@@ -170,8 +366,156 @@ pub struct LocalCallSession {
     pub rx_audio_packets: u64,
     pub tx_video_frames: u64,
     pub rx_video_frames: u64,
+    pub relayed_tx_packets: u64,
+    pub relayed_rx_packets: u64,
     pub audio_seq: u64,
     pub video_seq: u64,
+}
+
+/// Outcome of inspecting an inbound media packet's sequence number against the sliding dedup window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PacketOrderDecision {
+    /// Fresh packet that should be processed and (if eligible) relayed.
+    Accept,
+    /// Already seen via direct or alternate relay path — drop to prevent loops & double playback.
+    Duplicate,
+    /// Out-of-order video frame older than the latest displayed frame — drop to prevent flicker.
+    StaleVideo,
+}
+
+/// O(1) 128-packet sliding deduplication and sequence tracker for one `(conversation, origin, lane)`.
+#[derive(Clone, Copy, Debug, Default)]
+struct SequenceWindow {
+    initialized: bool,
+    highest_seq: u64,
+    /// Bit `i` (for `0 <= i < 128`) marks whether `highest_seq - i` has been seen.
+    seen_mask: u128,
+}
+
+impl SequenceWindow {
+    fn check_and_mark(&mut self, seq: u64, lane: MediaLane) -> PacketOrderDecision {
+        if !self.initialized {
+            self.initialized = true;
+            self.highest_seq = seq;
+            self.seen_mask = 1;
+            return PacketOrderDecision::Accept;
+        }
+
+        if seq > self.highest_seq {
+            let diff = seq - self.highest_seq;
+            self.seen_mask = if diff >= 128 {
+                1
+            } else {
+                (self.seen_mask << diff) | 1
+            };
+            self.highest_seq = seq;
+            return PacketOrderDecision::Accept;
+        }
+
+        let age = self.highest_seq - seq;
+        // Handle sender restart/sequence reset if jump is large (> 2000 packets behind).
+        if age > 2000 {
+            self.highest_seq = seq;
+            self.seen_mask = 1;
+            return PacketOrderDecision::Accept;
+        }
+
+        if age >= 128 {
+            return PacketOrderDecision::Duplicate;
+        }
+
+        let bit = 1u128 << age;
+        if (self.seen_mask & bit) != 0 {
+            return PacketOrderDecision::Duplicate;
+        }
+        self.seen_mask |= bit;
+
+        // Video frames are independent keyframes (JPEG/RGB): never overwrite a newer frame with a late one.
+        if lane == MediaLane::Video {
+            PacketOrderDecision::StaleVideo
+        } else {
+            PacketOrderDecision::Accept
+        }
+    }
+}
+
+/// Loop-free deduplication and topology-aware relay router for peer-relayed encrypted call media.
+#[derive(Default)]
+pub struct MediaRelayRouter {
+    windows: HashMap<(ConversationId, PeerId, MediaLane), SequenceWindow>,
+}
+
+impl MediaRelayRouter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Check deduplication and ordering for `(conversation_id, origin_peer_id, lane, sequence)`.
+    pub fn accept_and_order(
+        &mut self,
+        conversation_id: &ConversationId,
+        origin_peer_id: PeerId,
+        lane: MediaLane,
+        sequence: u64,
+    ) -> PacketOrderDecision {
+        self.windows
+            .entry((conversation_id.clone(), origin_peer_id, lane))
+            .or_default()
+            .check_and_mark(sequence, lane)
+    }
+
+    /// Remove all tracking state for a peer (e.g., when they leave a call or disconnect).
+    pub fn remove_peer(&mut self, peer_id: &PeerId) {
+        self.windows.retain(|(_, origin, _), _| origin != peer_id);
+    }
+
+    /// Clear state for an ended call.
+    pub fn clear_conversation(&mut self, conversation_id: &ConversationId) {
+        self.windows.retain(|(cid, _, _), _| cid != conversation_id);
+    }
+
+    /// Compute connected call peers that should receive a relayed copy of an encrypted packet.
+    ///
+    /// Topology-aware filtering avoids redundant relaying when `origin_peer_id` and a candidate
+    /// target are already known to share a direct link (`direct_peers`).
+    pub fn select_relay_targets(
+        origin_peer_id: PeerId,
+        from_peer: PeerId,
+        local_peer: PeerId,
+        hop_count: u8,
+        max_hops: u8,
+        connected_peers: &HashSet<PeerId>,
+        roster: &[CallParticipant],
+    ) -> Vec<PeerId> {
+        if hop_count >= max_hops {
+            return Vec::new();
+        }
+
+        let origin_direct: HashSet<PeerId> = roster
+            .iter()
+            .find(|p| p.device_peer_id == origin_peer_id)
+            .map(|p| p.direct_peers.iter().copied().collect())
+            .unwrap_or_default();
+
+        roster
+            .iter()
+            .filter_map(|candidate| {
+                let pid = candidate.device_peer_id;
+                if pid == local_peer || pid == origin_peer_id || pid == from_peer {
+                    return None;
+                }
+                if !connected_peers.contains(&pid) {
+                    return None;
+                }
+                // Skip if origin and candidate already maintain a direct connection.
+                if origin_direct.contains(&pid) || candidate.direct_peers.contains(&origin_peer_id)
+                {
+                    return None;
+                }
+                Some(pid)
+            })
+            .collect()
+    }
 }
 
 /// Thread-safe call roster and active call session state shared between `ChatApp`,
@@ -254,6 +598,17 @@ impl CallRegistry {
         list
     }
 
+    pub fn participant_user_id(
+        &self,
+        conversation_id: &ConversationId,
+        device_peer_id: &PeerId,
+    ) -> Option<UserId> {
+        self.rosters
+            .get(conversation_id)
+            .and_then(|m| m.get(device_peer_id))
+            .map(|p| p.user_id.clone())
+    }
+
     pub fn all_call_counts(&self) -> BTreeMap<ConversationId, usize> {
         self.rosters
             .iter()
@@ -282,6 +637,8 @@ impl CallRegistry {
             rx_audio_packets: session.rx_audio_packets,
             tx_video_frames: session.tx_video_frames,
             rx_video_frames: session.rx_video_frames,
+            relayed_tx_packets: session.relayed_tx_packets,
+            relayed_rx_packets: session.relayed_rx_packets,
         })
     }
 
@@ -293,10 +650,10 @@ impl CallRegistry {
 }
 
 /// Build deterministic AAD bytes binding an encrypted media packet to its conversation,
-/// sender identity, media kind, and sequence number.
+/// original authoring device identity, media kind, and sequence number.
 pub fn media_packet_aad(
     conversation_id: &ConversationId,
-    sender_peer_id: &PeerId,
+    origin_peer_id: &PeerId,
     media_kind: &EncryptedMediaKind,
     sequence: u64,
 ) -> Vec<u8> {
@@ -310,7 +667,7 @@ pub fn media_packet_aad(
     format!(
         "streuen-media-v1|{}|{}|{}|{}",
         conversation_id.as_str(),
-        sender_peer_id.to_base58(),
+        origin_peer_id.to_base58(),
         kind_tag,
         sequence
     )

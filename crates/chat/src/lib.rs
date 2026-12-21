@@ -5,9 +5,15 @@ mod libp2p;
 pub mod media;
 
 pub use app::ChatApp;
-pub use call::{ActiveCallSnapshot, CallParticipant, CallSignalAction, EncryptedMediaKind, VideoFrame};
+pub use call::{
+    ActiveCallSnapshot, CallParticipant, CallSignalAction, DEFAULT_MEDIA_MAX_HOPS,
+    EncryptedMediaKind, MediaFrameWire, MediaLane, MediaRelayRouter, PacketOrderDecision,
+    VideoFrame,
+};
 pub use discovery::{ContactTicket, PairingTicket};
-pub use media::{DeviceInventory, MediaDeviceInfo, MediaDeviceKind};
+pub use media::{
+    AUDIO_FRAME_DURATION_MS, DeviceInventory, JitterBufferStats, MediaDeviceInfo, MediaDeviceKind,
+};
 pub use streuen_storage as storage;
 
 #[cfg(test)]
@@ -751,5 +757,393 @@ mod tests {
 
         alice.drop_call().unwrap();
         assert!(alice.active_call().is_none());
+    }
+
+    #[test]
+    fn media_frame_wire_binary_codec_roundtrip() {
+        let origin = ::libp2p::identity::Keypair::generate_ed25519()
+            .public()
+            .to_peer_id();
+        let kinds = [
+            EncryptedMediaKind::AudioMulaw {
+                sample_rate_hz: 16_000,
+            },
+            EncryptedMediaKind::VideoRgb {
+                width: 320,
+                height: 240,
+            },
+            EncryptedMediaKind::VideoJpeg {
+                width: 640,
+                height: 360,
+            },
+        ];
+
+        for (i, kind) in kinds.into_iter().enumerate() {
+            let wire = MediaFrameWire {
+                conversation_id: ConversationId::from("chan:video:test-room".to_string()),
+                origin_peer_id: origin,
+                hop_count: 1,
+                max_hops: DEFAULT_MEDIA_MAX_HOPS,
+                media_kind: kind,
+                sequence: 42 + i as u64,
+                epoch: 3,
+                key_id: streuen_storage::ContentHash::from_bytes([0xAB; 32]),
+                nonce: [0x11; 12],
+                salt: [0x22; 16],
+                ciphertext: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            };
+            let encoded = wire.encode_binary().unwrap();
+            let decoded = MediaFrameWire::decode_binary(&encoded).unwrap();
+            assert_eq!(decoded, wire);
+        }
+
+        // Truncated buffer is rejected cleanly.
+        assert!(MediaFrameWire::decode_binary(&[1, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn media_relay_router_dedup_ordering_and_topology_selection() {
+        use std::collections::HashSet;
+
+        let conv = ConversationId::from("chan:video:mesh".to_string());
+        let peer_a = ::libp2p::identity::Keypair::generate_ed25519()
+            .public()
+            .to_peer_id();
+        let peer_b = ::libp2p::identity::Keypair::generate_ed25519()
+            .public()
+            .to_peer_id();
+        let peer_c = ::libp2p::identity::Keypair::generate_ed25519()
+            .public()
+            .to_peer_id();
+
+        let mut router = MediaRelayRouter::new();
+        // Fresh packets accepted; duplicates dropped.
+        assert_eq!(
+            router.accept_and_order(&conv, peer_a, MediaLane::Video, 10),
+            PacketOrderDecision::Accept
+        );
+        assert_eq!(
+            router.accept_and_order(&conv, peer_a, MediaLane::Video, 10),
+            PacketOrderDecision::Duplicate
+        );
+        // Late video frame older than highest_seq is dropped as StaleVideo.
+        assert_eq!(
+            router.accept_and_order(&conv, peer_a, MediaLane::Video, 9),
+            PacketOrderDecision::StaleVideo
+        );
+        // Slightly out-of-order audio packet is accepted for the jitter buffer.
+        assert_eq!(
+            router.accept_and_order(&conv, peer_a, MediaLane::Audio, 10),
+            PacketOrderDecision::Accept
+        );
+        assert_eq!(
+            router.accept_and_order(&conv, peer_a, MediaLane::Audio, 9),
+            PacketOrderDecision::Accept
+        );
+        assert_eq!(
+            router.accept_and_order(&conv, peer_a, MediaLane::Audio, 9),
+            PacketOrderDecision::Duplicate
+        );
+
+        let uid_a = streuen_storage::UserId::from_root_keypair(&::libp2p::identity::Keypair::generate_ed25519());
+        let uid_b = streuen_storage::UserId::from_root_keypair(&::libp2p::identity::Keypair::generate_ed25519());
+        let uid_c = streuen_storage::UserId::from_root_keypair(&::libp2p::identity::Keypair::generate_ed25519());
+
+        let mk = |uid: streuen_storage::UserId, pid: ::libp2p::PeerId, direct: Vec<::libp2p::PeerId>| CallParticipant {
+            user_id: uid,
+            device_peer_id: pid,
+            display_name: "p".into(),
+            muted: false,
+            deafened: false,
+            video_enabled: true,
+            speaking: false,
+            audio_level: 0,
+            joined_at_ms: 0,
+            last_seen_ms: 0,
+            direct_peers: direct,
+        };
+
+        // Chain topology A <-> B <-> C: B should relay A's packets to C.
+        let b_connected: HashSet<_> = [peer_a, peer_c].into_iter().collect();
+        let chain_roster = vec![
+            mk(uid_a.clone(), peer_a, vec![peer_b]),
+            mk(uid_b.clone(), peer_b, vec![peer_a, peer_c]),
+            mk(uid_c.clone(), peer_c, vec![peer_b]),
+        ];
+        let targets = MediaRelayRouter::select_relay_targets(
+            peer_a,
+            peer_a,
+            peer_b,
+            0,
+            DEFAULT_MEDIA_MAX_HOPS,
+            &b_connected,
+            &chain_roster,
+        );
+        assert_eq!(targets, vec![peer_c]);
+
+        // Full mesh A <-> B <-> C <-> A: B must NOT redundantly relay A's packets to C.
+        let mesh_roster = vec![
+            mk(uid_a, peer_a, vec![peer_b, peer_c]),
+            mk(uid_b, peer_b, vec![peer_a, peer_c]),
+            mk(uid_c, peer_c, vec![peer_a, peer_b]),
+        ];
+        let mesh_targets = MediaRelayRouter::select_relay_targets(
+            peer_a,
+            peer_a,
+            peer_b,
+            0,
+            DEFAULT_MEDIA_MAX_HOPS,
+            &b_connected,
+            &mesh_roster,
+        );
+        assert!(mesh_targets.is_empty());
+
+        // Hop limit reached -> no further relaying.
+        let capped = MediaRelayRouter::select_relay_targets(
+            peer_a,
+            peer_a,
+            peer_b,
+            DEFAULT_MEDIA_MAX_HOPS,
+            DEFAULT_MEDIA_MAX_HOPS,
+            &b_connected,
+            &chain_roster,
+        );
+        assert!(capped.is_empty());
+    }
+
+    #[test]
+    fn adaptive_audio_jitter_buffer_reorders_and_conceals_loss() {
+        use crate::media::AudioMixer;
+
+        let peer = ::libp2p::identity::Keypair::generate_ed25519()
+            .public()
+            .to_peer_id();
+        let rate = 16_000u32;
+        let frame_len = (rate as usize * AUDIO_FRAME_DURATION_MS) / 1000; // 320 samples (20 ms)
+
+        let f1 = vec![0.10f32; frame_len];
+        let f2 = vec![0.25f32; frame_len];
+        let f3 = vec![0.40f32; frame_len];
+
+        let mut mixer = AudioMixer::new(rate);
+
+        // Push only 1 frame (20 ms < 40 ms priming delay): buffer holds silence until primed.
+        mixer.push_peer_audio_sequenced(peer, 1, &f1, rate);
+        let mut primed_check = vec![0.0f32; frame_len];
+        mixer.mix_into_interleaved(&mut primed_check, 1, 100, false);
+        assert!(primed_check.iter().all(|&s| s == 0.0));
+
+        // Push frames 3 then 2 out of order -> now 60 ms buffered (>= 40 ms), plays in order 1, 2, 3!
+        mixer.push_peer_audio_sequenced(peer, 3, &f3, rate);
+        mixer.push_peer_audio_sequenced(peer, 2, &f2, rate);
+
+        let mut out1 = vec![0.0f32; frame_len];
+        let mut out2 = vec![0.0f32; frame_len];
+        let mut out3 = vec![0.0f32; frame_len];
+        mixer.mix_into_interleaved(&mut out1, 1, 100, false);
+        mixer.mix_into_interleaved(&mut out2, 1, 100, false);
+        mixer.mix_into_interleaved(&mut out3, 1, 100, false);
+
+        assert!((out1[0] - 0.10f32.tanh()).abs() < 0.01);
+        assert!((out2[0] - 0.25f32.tanh()).abs() < 0.01);
+        assert!((out3[0] - 0.40f32.tanh()).abs() < 0.01);
+
+        // Late packet (seq 2 arriving after seq 3 played) must be dropped and counted.
+        mixer.push_peer_audio_sequenced(peer, 2, &f2, rate);
+        assert_eq!(mixer.jitter_stats_for(&peer).unwrap().dropped_late, 1);
+
+        // Missing packet seq 4 while seq 5 is queued -> triggers smooth non-zero PLC concealment!
+        let f5 = vec![0.35f32; frame_len];
+        mixer.push_peer_audio_sequenced(peer, 5, &f5, rate);
+        let mut plc_out = vec![0.0f32; frame_len];
+        mixer.mix_into_interleaved(&mut plc_out, 1, 100, false);
+        assert!(plc_out.iter().any(|s| s.abs() > 0.05));
+        assert!(mixer.jitter_stats_for(&peer).unwrap().concealed_frames >= 1);
+
+        let mut out5 = vec![0.0f32; frame_len];
+        mixer.mix_into_interleaved(&mut out5, 1, 100, false);
+        assert!((out5[0] - 0.35f32.tanh()).abs() < 0.01);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn end_to_end_three_peer_relayed_encrypted_call_over_persistent_streams() {
+        use std::time::Duration;
+        use streuen_storage::ChannelKind;
+
+        async fn wait_for_listen_addr(app: &mut ChatApp) -> Multiaddr {
+            for _ in 0..100 {
+                for ev in app.drain_events() {
+                    if let ToApp::ListeningOn(addr) = ev {
+                        return addr;
+                    }
+                }
+                if let Some(addr) = app.listen_addrs().first().cloned() {
+                    return addr;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            panic!("timed out waiting for listen address");
+        }
+
+        // Topology: Alice <-> Bob (Relay) <-> Carol. Alice and Carol NEVER connect directly!
+        let mut alice =
+            ChatApp::with_storage("Alice".into(), "Laptop".into(), Box::new(MemoryStorage::new()))
+                .unwrap();
+        let mut bob =
+            ChatApp::with_storage("Bob".into(), "Relay".into(), Box::new(MemoryStorage::new()))
+                .unwrap();
+        let mut carol =
+            ChatApp::with_storage("Carol".into(), "Desktop".into(), Box::new(MemoryStorage::new()))
+                .unwrap();
+
+        alice.chat_dispatch(ToChat::ListenOn("/ip4/127.0.0.1/tcp/0".parse().unwrap()));
+        bob.chat_dispatch(ToChat::ListenOn("/ip4/127.0.0.1/tcp/0".parse().unwrap()));
+        carol.chat_dispatch(ToChat::ListenOn("/ip4/127.0.0.1/tcp/0".parse().unwrap()));
+        let _ = wait_for_listen_addr(&mut alice).await;
+        let _ = wait_for_listen_addr(&mut bob).await;
+        let _ = wait_for_listen_addr(&mut carol).await;
+
+        // Connect Alice <-> Bob and Carol <-> Bob ONLY.
+        let bob_ticket_1 = bob.create_contact_ticket().unwrap();
+        let bob_ticket_2 = bob.create_contact_ticket().unwrap();
+        alice.add_contact_ticket(bob_ticket_1).unwrap();
+        carol.add_contact_ticket(bob_ticket_2).unwrap();
+
+        let alice_uid = alice.user_id();
+        let bob_uid = bob.user_id();
+        let carol_uid = carol.user_id();
+
+        let mut synced = false;
+        for _ in 0..120 {
+            let _ = alice.drain_events();
+            let _ = bob.drain_events();
+            let _ = carol.drain_events();
+            if bob.known_identity(&alice_uid).is_some()
+                && bob.known_identity(&carol_uid).is_some()
+                && alice.known_identity(&bob_uid).is_some()
+                && carol.known_identity(&bob_uid).is_some()
+            {
+                synced = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(synced, "Alice and Carol should both sync identities with Bob");
+        assert_eq!(alice.connected_peer_count(), 1, "Alice must only connect to Bob");
+        assert_eq!(carol.connected_peer_count(), 1, "Carol must only connect to Bob");
+
+        // Bob creates a Video channel and invites both Alice and Carol.
+        let (chan_id, _) = bob
+            .create_channel_with_kind("relay-room".into(), ChannelKind::Video)
+            .unwrap();
+        bob.invite_user_to_channel(chan_id.clone(), "relay-room".into(), alice_uid.clone())
+            .unwrap();
+        bob.invite_user_to_channel(chan_id.clone(), "relay-room".into(), carol_uid.clone())
+            .unwrap();
+
+        let mut both_invited = false;
+        for _ in 0..120 {
+            let _ = alice.drain_events();
+            let _ = bob.drain_events();
+            let _ = carol.drain_events();
+            if alice.channels_with_info().iter().any(|c| c.conversation_id == chan_id)
+                && carol.channels_with_info().iter().any(|c| c.conversation_id == chan_id)
+            {
+                both_invited = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(both_invited, "Both Alice and Carol should receive the Video channel invite");
+
+        // All 3 join the call; Bob propagates roster updates so all 3 see 3 participants!
+        bob.join_call(chan_id.clone()).unwrap();
+        alice.join_call(chan_id.clone()).unwrap();
+        carol.join_call(chan_id.clone()).unwrap();
+
+        let mut all_three_seen = false;
+        for _ in 0..160 {
+            let _ = alice.drain_events();
+            let _ = bob.drain_events();
+            let _ = carol.drain_events();
+            if alice.call_participants_for(&chan_id).len() == 3
+                && bob.call_participants_for(&chan_id).len() == 3
+                && carol.call_participants_for(&chan_id).len() == 3
+            {
+                all_three_seen = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            all_three_seen,
+            "All 3 participants should converge on a 3-member roster via Bob's RosterSync"
+        );
+
+        // Alice transmits encrypted audio + video frames over persistent streams;
+        // Bob relays the ciphertext untouched to Carol; Carol decrypts Alice's media!
+        let test_audio = crate::media::encode_mulaw_f32(&vec![0.25f32; 320]);
+        let test_frame = crate::media::generate_test_pattern_frame(160, 120, 3, 50, false);
+        alice.push_external_audio_frame(test_audio.clone(), 16_000, true, 70);
+        alice.push_external_video_frame(test_frame.clone());
+
+        let mut carol_got_alice_audio = false;
+        let mut carol_got_alice_video = false;
+        for _ in 0..160 {
+            let _ = alice.drain_events();
+            let _ = bob.drain_events();
+            for ev in carol.drain_events() {
+                if let ToApp::AudioFrameReceived {
+                    conversation_id,
+                    sender_user_id,
+                    mulaw_bytes,
+                    ..
+                } = ev
+                {
+                    if conversation_id == chan_id
+                        && sender_user_id == alice_uid
+                        && mulaw_bytes == test_audio
+                    {
+                        carol_got_alice_audio = true;
+                    }
+                }
+            }
+            if let Some(snap) = carol.active_call() {
+                if snap.remote_video_frames.contains_key(&alice_uid) {
+                    carol_got_alice_video = true;
+                }
+            }
+            if carol_got_alice_audio && carol_got_alice_video {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        assert!(
+            carol_got_alice_audio,
+            "Carol must receive & decrypt Alice's E2EE audio relayed through Bob"
+        );
+        assert!(
+            carol_got_alice_video,
+            "Carol must receive & decrypt Alice's E2EE video relayed through Bob"
+        );
+
+        let bob_snap = bob.active_call().unwrap();
+        let carol_snap = carol.active_call().unwrap();
+        assert!(
+            bob_snap.relayed_tx_packets >= 2,
+            "Bob should report relayed_tx_packets >= 2, got {}",
+            bob_snap.relayed_tx_packets
+        );
+        assert!(
+            carol_snap.relayed_rx_packets >= 2,
+            "Carol should report relayed_rx_packets >= 2, got {}",
+            carol_snap.relayed_rx_packets
+        );
+
+        alice.drop_call().unwrap();
+        bob.drop_call().unwrap();
+        carol.drop_call().unwrap();
     }
 }

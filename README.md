@@ -27,12 +27,14 @@ Streuen is organized as a Cargo workspace (Rust `1.100.1`, Edition `2024`):
 
 ## Documentation
 
-- [**Architecture**](./docs/architecture.md) — Workspace structure, component boundaries, event flow, and native vs. WASM design.
+- [**Architecture & System Handbook**](./docs/architecture.md) — Comprehensive living guide to workspace crates, protocols, storage, security, clients, and configuration.
+- [**Real-Time Voice & Video Calls**](./docs/voice-and-video-calls.md) — Persistent binary media streams, peer-relayed E2EE call forwarding, 20 ms adaptive jitter buffering, and HD video capture/compression.
+- [**Future Improvements & Trade-Offs**](./docs/future-improvements.md) — Candidate upgrades (Opus, H.264/VP8, QUIC datagrams, RNNoise/AEC, SFU election, etc.) with reasons, benefits, and trade-offs.
 - [**Data Model & Storage**](./docs/data-model-and-storage.md) — Hash-linked (blockchain-like) message logs, cryptographic verification, and peer-to-peer history synchronization.
 - [**Identity & Multi-Device Sync**](./docs/identity-and-multi-device.md) — Two-tier identity (Root `UserId` + per-device `PeerId`s), device pairing, revocation, and computer/phone history synchronization.
 - [**Security & Post-Quantum E2EE**](./docs/security-and-encryption.md) — Hybrid X25519 + ML-KEM-1024 key encapsulation, Ed25519 + ML-DSA-65 signatures, AES-256-GCM message encryption, Argon2id at-rest storage, and threat model.
 - [**Networking & Connectivity**](./docs/networking.md) — libp2p transports, contact tickets, private rendezvous discovery, NAT traversal, and offline delivery.
-- [**Roadmap & Status**](./docs/roadmap.md) — What is currently implemented, known gaps, and planned milestones.
+- [**Roadmap & Status**](./docs/roadmap.md) — Project milestones and history.
 
 Crate-specific documentation:
 - [`crates/chat/README.md`](./crates/chat/README.md)
