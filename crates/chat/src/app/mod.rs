@@ -4,12 +4,12 @@ pub mod users;
 
 use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
-#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{
-    Condvar,
+    Arc, Mutex,
     atomic::{AtomicU32, Ordering},
 };
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Condvar;
 
 use futures_channel::mpsc::{self, UnboundedReceiver};
 use libp2p::{Multiaddr, PeerId};
@@ -26,6 +26,7 @@ use crate::call::{
 use crate::discovery::{ContactTicket, PairingTicket};
 use crate::libp2p::behaviour::InnerChatBehavior;
 pub use crate::libp2p::behaviour::ToChat;
+use crate::libp2p::media_plane::{MediaKeyCache, MediaPlaneHandle};
 use crate::libp2p::{ActivePairing, SharedSwarmState};
 use crate::media::{
     AudioMixer, DeviceInventory, encode_video_frame_jpeg, enumerate_media_devices,
@@ -43,6 +44,8 @@ pub const DEFAULT_PAIRING_TTL_MS: u64 = 5 * 60 * 1000;
 /// two-tier multi-device identity, peer discovery, and the background libp2p swarm.
 pub struct ChatApp {
     store: Arc<Mutex<LocalStore>>,
+    local_peer_id: PeerId,
+    media_keys: MediaKeyCache,
     listen_addrs: Arc<Mutex<Vec<Multiaddr>>>,
     connected_peers: Arc<Mutex<HashSet<PeerId>>>,
     active_pairing: Arc<Mutex<Option<ActivePairing>>>,
@@ -52,12 +55,12 @@ pub struct ChatApp {
     app_rx: UnboundedReceiver<ToApp>,
     app_callbacks: Vec<AppCallback>,
     chat_behavior: InnerChatBehavior,
+    media_plane: MediaPlaneHandle,
+    video_bitrate_kbps: Arc<AtomicU32>,
     #[cfg(not(target_arch = "wasm32"))]
     media_handle: Option<NativeCallMediaHandle>,
     #[cfg(not(target_arch = "wasm32"))]
     video_encoder_slot: Option<Arc<(Mutex<(Option<VideoFrame>, bool)>, Condvar)>>,
-    #[cfg(not(target_arch = "wasm32"))]
-    video_bitrate_kbps: Arc<AtomicU32>,
     #[cfg(not(target_arch = "wasm32"))]
     mic_test: Option<NativeMicTestHandle>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -78,6 +81,8 @@ impl ChatApp {
     ) -> Result<Self, error::ChatAppError> {
         let local_store = LocalStore::load_or_init(name, device_name, backend)?;
         let device_keypair = local_store.device_keypair().clone();
+        let local_peer_id = local_store.device_peer_id();
+        let media_keys = MediaKeyCache::from_store(&local_store);
 
         let store = Arc::new(Mutex::new(local_store));
         let listen_addrs = Arc::new(Mutex::new(Vec::new()));
@@ -95,6 +100,7 @@ impl ChatApp {
 
         let shared = SharedSwarmState {
             store: store.clone(),
+            media_keys: media_keys.clone(),
             listen_addrs: listen_addrs.clone(),
             connected_peers: connected_peers.clone(),
             active_pairing: active_pairing.clone(),
@@ -104,10 +110,12 @@ impl ChatApp {
             app_tx: app_tx.clone(),
         };
 
-        let chat_behavior = crate::libp2p::run_swarm(device_keypair, shared)?;
+        let (chat_behavior, media_plane) = crate::libp2p::run_swarm(device_keypair, shared)?;
 
         Ok(Self {
             store,
+            local_peer_id,
+            media_keys,
             listen_addrs,
             connected_peers,
             active_pairing,
@@ -117,12 +125,12 @@ impl ChatApp {
             app_rx,
             app_callbacks: Vec::new(),
             chat_behavior,
+            media_plane,
+            video_bitrate_kbps: Arc::new(AtomicU32::new(initial_bitrate)),
             #[cfg(not(target_arch = "wasm32"))]
             media_handle: None,
             #[cfg(not(target_arch = "wasm32"))]
             video_encoder_slot: None,
-            #[cfg(not(target_arch = "wasm32"))]
-            video_bitrate_kbps: Arc::new(AtomicU32::new(initial_bitrate)),
             #[cfg(not(target_arch = "wasm32"))]
             mic_test: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -144,7 +152,7 @@ impl ChatApp {
     }
 
     pub fn device_peer_id(&self) -> PeerId {
-        self.store.lock().unwrap().device_peer_id()
+        self.local_peer_id
     }
 
     pub fn identity_chain(&self) -> IdentityChain {
@@ -262,11 +270,12 @@ impl ChatApp {
         name: String,
         kind: ChannelKind,
     ) -> Result<(ConversationId, MessageBlock), error::ChatAppError> {
-        let (conv_id, block) = self
-            .store
-            .lock()
-            .unwrap()
-            .create_channel_with_kind(name, kind)?;
+        let (conv_id, block) = {
+            let mut store = self.store.lock().unwrap();
+            let res = store.create_channel_with_kind(name, kind)?;
+            self.media_keys.sync_from_store(&store);
+            res
+        };
         self.chat_dispatch(ToChat::BroadcastAccountState);
         self.chat_dispatch(ToChat::BroadcastBlock {
             conversation_id: conv_id.clone(),
@@ -305,6 +314,7 @@ impl ChatApp {
                 channel_name.clone(),
                 invitee_user_id.clone(),
             )?;
+            self.media_keys.sync_from_store(&store);
             (block, kind)
         };
         self.chat_dispatch(ToChat::SendChannelInvite {
@@ -337,10 +347,11 @@ impl ChatApp {
             || prev.output_device != saved.output_device
             || prev.video_device != saved.video_device;
 
+        self.video_bitrate_kbps
+            .store(saved.video_bitrate_kbps, Ordering::Relaxed);
+
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.video_bitrate_kbps
-                .store(saved.video_bitrate_kbps, Ordering::Relaxed);
             if self.mic_test.is_some() {
                 self.mic_test = Some(NativeMicTestHandle::start(saved.clone()));
             }
@@ -457,6 +468,7 @@ impl ChatApp {
                 )));
             }
             let _ = store.ensure_conversation_key(&conversation_id)?;
+            self.media_keys.sync_from_store(&store);
             let name = store
                 .account_state_view()
                 .channels
@@ -829,11 +841,8 @@ impl ChatApp {
             }
         };
         if let Some(conversation_id) = active_cid {
-            self.chat_dispatch(ToChat::SendMediaPacket {
-                conversation_id,
-                media_kind: EncryptedMediaKind::AudioMulaw { sample_rate_hz },
-                payload: mulaw_bytes,
-            });
+            self.media_plane
+                .send_audio(conversation_id, sample_rate_hz, mulaw_bytes);
         }
     }
 
@@ -857,7 +866,7 @@ impl ChatApp {
             }
         };
         if let Some(conversation_id) = active_cid {
-            let bitrate = self.media_settings().video_bitrate_kbps;
+            let bitrate = self.video_bitrate_kbps.load(Ordering::Relaxed);
             let (media_kind, payload) = match encode_video_frame_jpeg(&frame, bitrate) {
                 Some(jpeg) => (
                     EncryptedMediaKind::VideoJpeg {
@@ -874,11 +883,8 @@ impl ChatApp {
                     frame.rgb,
                 ),
             };
-            self.chat_dispatch(ToChat::SendMediaPacket {
-                conversation_id: conversation_id.clone(),
-                media_kind,
-                payload,
-            });
+            self.media_plane
+                .send_video(conversation_id.clone(), media_kind, payload);
             let _ = self.app_tx.unbounded_send(ToApp::CallMediaUpdated {
                 conversation_id,
             });
@@ -920,7 +926,7 @@ impl ChatApp {
                 if is_video_chan {
                     let slot = Arc::new((Mutex::new((None::<VideoFrame>, false)), Condvar::new()));
                     let slot_worker = slot.clone();
-                    let behavior_enc = self.chat_behavior.clone();
+                    let media_plane_enc = self.media_plane.clone();
                     let cid_enc = conversation_id.clone();
                     let bitrate_enc = self.video_bitrate_kbps.clone();
                     std::thread::Builder::new()
@@ -954,11 +960,7 @@ impl ChatApp {
                                             frame.rgb,
                                         ),
                                     };
-                                behavior_enc.send(ToChat::SendMediaPacket {
-                                    conversation_id: cid_enc.clone(),
-                                    media_kind,
-                                    payload,
-                                });
+                                media_plane_enc.send_video(cid_enc.clone(), media_kind, payload);
                             }
                         })
                         .ok();
@@ -971,6 +973,7 @@ impl ChatApp {
             let calls_cb = self.calls.clone();
             let connected_cb = self.connected_peers.clone();
             let behavior_cb = self.chat_behavior.clone();
+            let media_plane_cb = self.media_plane.clone();
             let app_tx_cb = self.app_tx.clone();
             let cid = conversation_id.clone();
 
@@ -1006,11 +1009,7 @@ impl ChatApp {
                                 p.last_seen_ms = now_ms();
                             }
                         }
-                        behavior_cb.send(ToChat::SendMediaPacket {
-                            conversation_id: cid.clone(),
-                            media_kind: EncryptedMediaKind::AudioMulaw { sample_rate_hz },
-                            payload: mulaw_bytes,
-                        });
+                        media_plane_cb.send_audio(cid.clone(), sample_rate_hz, mulaw_bytes);
                     }
                     OutboundMediaEvent::VoiceState { speaking, level } => {
                         let signal_info = {
@@ -1205,11 +1204,12 @@ impl ChatApp {
         device_peer_id: PeerId,
         reason: Option<String>,
     ) -> Result<IdentityChain, error::ChatAppError> {
-        let chain = self
-            .store
-            .lock()
-            .unwrap()
-            .revoke_device(device_peer_id, reason)?;
+        let chain = {
+            let mut store = self.store.lock().unwrap();
+            let chain = store.revoke_device(device_peer_id, reason)?;
+            self.media_keys.sync_from_store(&store);
+            chain
+        };
         self.chat_dispatch(ToChat::SyncAllPeers);
         Ok(chain)
     }
@@ -1254,6 +1254,11 @@ impl ChatApp {
         }
         events
     }
+
+    #[cfg(test)]
+    pub(crate) fn store_handle_for_test(&self) -> Arc<Mutex<LocalStore>> {
+        self.store.clone()
+    }
 }
 
 impl Drop for ChatApp {
@@ -1264,6 +1269,7 @@ impl Drop for ChatApp {
             self.mic_test = None;
             self.camera_test = None;
         }
+        self.media_plane.shutdown();
         self.chat_behavior.send(ToChat::Shutdown);
     }
 }

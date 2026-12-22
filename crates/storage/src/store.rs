@@ -593,6 +593,26 @@ impl LocalStore {
         self.state.conversation_keys.get(conversation_id)
     }
 
+    /// Snapshot all local conversation key rings (used to populate the lock-free/RwLock media key cache).
+    pub fn all_conversation_keys(&self) -> BTreeMap<ConversationId, ConversationKeyRing> {
+        self.state.conversation_keys.clone()
+    }
+
+    /// Snapshot every known authorized device `PeerId -> UserId` mapping (own + remote contacts).
+    pub fn all_authorized_device_users(&self) -> BTreeMap<PeerId, UserId> {
+        let mut map = BTreeMap::new();
+        let local_uid = self.state.identity_chain.user_id.clone();
+        for dev in self.state.identity_chain.active_devices() {
+            map.insert(dev.peer_id, local_uid.clone());
+        }
+        for (uid, chain) in &self.state.known_identities {
+            for dev in chain.active_devices() {
+                map.insert(dev.peer_id, uid.clone());
+            }
+        }
+        map
+    }
+
     /// Return any encryption `key_id`s referenced by encrypted blocks in `conversation_id`
     /// that are not yet present in our local `ConversationKeyRing`.
     pub fn missing_key_ids(&self, conversation_id: &ConversationId) -> Vec<crate::hash::ContentHash> {

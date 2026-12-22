@@ -5,6 +5,7 @@
 ## Quick Lookup
 
 - [End-to-End Media Pipeline](#end-to-end-media-pipeline)
+- [Independent Audio & Video Event Loops](#independent-audio--video-event-loops)
 - [Persistent Binary Media Streams](#persistent-binary-media-streams)
 - [Peer-Relayed Encrypted Call Forwarding](#peer-relayed-encrypted-call-forwarding)
 - [Adaptive Audio Jitter Buffer & 20 ms Framing](#adaptive-audio-jitter-buffer--20-ms-framing)
@@ -20,25 +21,38 @@
 flowchart LR
     MIC["Mic (cpal)\n20 ms PCM"] --> DSP["AudioCaptureDsp\nGain · HPF · Echo · AGC · VAD"]
     DSP --> MULAW["G.711 μ-law\n(50 pkt/s)"]
-    CAM["Camera (AVFoundation 720p)\nBilinear Crop+Scale"] --> JPEG["JPEG Encoder\n(Quality 55–88)"]
+    CAM["Camera (AVFoundation 720p)\nBilinear Crop+Scale"] --> JPEG["streuen-video-encoder\n(Latest-Frame-Wins JPEG)"]
 
-    MULAW --> ENC["AES-256-GCM + HKDF-SHA512\nAAD bound to origin_peer_id"]
-    JPEG --> ENC
+    MULAW --> ALOOP["Independent Audio Loop\nMediaKeyCache RwLock + Relay\nPer-Peer Stream Writers/Readers"]
+    JPEG --> VLOOP["Independent Video Loop\nMediaKeyCache RwLock + Relay\nPer-Peer Stream Writers/Readers"]
 
-    ENC --> STREAM["MediaStreamBehaviour\n/media-audio/0.1.0 (queue=4)\n/media-video/0.1.0 (queue=2)"]
-    STREAM --> RELAY["Peer-Relayed E2EE Forwarder\n(MediaRelayRouter: dedup + hop <= 2)"]
-    RELAY --> DEC["AES-256-GCM Decrypt"]
-
-    DEC --> JB["PeerJitterBuffer\n40–160 ms Adaptive + PLC"]
+    ALOOP --> JB["PeerJitterBuffer\n40–160 ms Adaptive + PLC"]
     JB --> SPK["Speaker Mixer (cpal)\ntanh soft limiter"]
-    DEC --> RENDER["Video Frame Renderer\nGPUI RenderImage / TUI Half-Block"]
+    VLOOP --> VDEC["streuen-video-decoder\n(Per-Sender Latest-Frame-Wins JPEG)"]
+    VDEC --> RENDER["Video Frame Renderer\nGPUI RenderImage / TUI Half-Block"]
 ```
+
+---
+
+## Independent Audio & Video Event Loops
+
+Source: [`crates/chat/src/libp2p/media_plane.rs`](../crates/chat/src/libp2p/media_plane.rs), [`crates/chat/src/libp2p/media_stream.rs`](../crates/chat/src/libp2p/media_stream.rs)
+
+Real-time call media is fully decoupled from the libp2p control-plane swarm loop (`run_swarm_loop`) and from `Mutex<LocalStore>`:
+
+- **Stream handoff (`MediaStreamBehaviour` + `MediaStreamOpener`):** `MediaStreamHandler` negotiates `/streuen/media-audio/0.1.0` and `/streuen/media-video/0.1.0` substreams lazily via `MediaStreamOpener::request_outbound` and immediately hands the raw `libp2p::Stream` over a channel (`MediaStreamLifecycle`) to the matching Audio or Video loop. Once opened, zero per-frame traffic crosses `InnerChatBehavior` or `run_swarm_loop`.
+- **Two independent lane loops (`run_media_lane_loop`):**
+  - **Audio loop (`MediaLane::Audio`):** Receives 20 ms μ-law frames directly from `cpal`, owns its own `MediaRelayRouter` and per-peer writer/reader tasks, encrypts/decrypts, relays, decodes μ-law, and feeds `AudioMixer` directly.
+  - **Video loop (`MediaLane::Video`):** Receives JPEG frames directly from `streuen-video-encoder`, owns its own `MediaRelayRouter` and per-peer writer/reader tasks, encrypts/decrypts, relays, and hands inbound JPEGs to `streuen-video-decoder`.
+- **Non-blocking per-peer writers & readers:** Each peer's open outbound stream runs in its own async writer task pulling from a cross-platform bounded drop-oldest queue (`4` audio / `2` video frames), so a slow link to one peer never stalls frames to other peers. Each inbound substream runs in its own reader task (capped at `8` per peer per lane).
+- **Zero `LocalStore` lock contention (`MediaKeyCache`):** Active conversation key rings and authorized `PeerId -> UserId` mappings are cached in a read-optimized `Arc<RwLock<MediaKeyCache>>` refreshed only on control-plane key/identity updates. Audio and video TX/RX never block behind chat message writes or synchronous `FileStorage::save()` / Argon2id disk persistence.
+- **Off-loop inbound video decoding (`InboundVideoDecoder`):** On native platforms, inbound JPEG payloads are dispatched to a dedicated `streuen-video-decoder` OS thread using per-sender latest-frame-wins slots with round-robin fairness across remote participants, so slow high-resolution JPEG decoding never stalls audio, relaying, or network I/O. (Missing decryption keys still trigger an asynchronous `ToChat::RequestMissingMediaKey` request on the control plane.)
 
 ---
 
 ## Persistent Binary Media Streams
 
-Source: [`crates/chat/src/libp2p/media_stream.rs`](../crates/chat/src/libp2p/media_stream.rs), [`crates/chat/src/call.rs`](../crates/chat/src/call.rs)
+Source: [`crates/chat/src/libp2p/media_stream.rs`](../crates/chat/src/libp2p/media_stream.rs), [`crates/chat/src/libp2p/media_plane.rs`](../crates/chat/src/libp2p/media_plane.rs), [`crates/chat/src/call.rs`](../crates/chat/src/call.rs)
 
 Instead of opening a new request-response substream per packet, calls stream over **two persistent libp2p substreams per connected peer**:
 
@@ -49,8 +63,8 @@ Instead of opening a new request-response substream per packet, calls stream ove
 
 ### Why Two Separate Lanes?
 - **No per-packet handshake or ACK:** Each lane negotiates its substream lazily on the first frame and stays open for the duration of the call, removing multistream-select, CBOR encoding, and `MediaAck` round-trip overhead.
-- **No audio/video head-of-line blocking:** Large JPEG video frames never delay 20 ms voice packets; `MediaStreamHandler::poll` always drains the audio lane before video.
-- **Bounded latency:** Drop-oldest queues ensure slow links shed stale frames immediately rather than building multi-second delay. If a substream breaks, the handler drops stale backlog and reopens cleanly on the next frame.
+- **No audio/video head-of-line blocking:** Large JPEG video frames run on a completely separate event loop and substream from 20 ms voice packets, and `MediaStreamHandler` prioritizes negotiating audio substreams ahead of video.
+- **Bounded latency:** Per-peer drop-oldest queues ensure slow links shed stale frames immediately rather than building multi-second delay. If a substream breaks, its writer task exits, clears stale backlog, and reopens lazily on the next frame.
 
 ### Binary Wire Format (`MediaFrameWire`)
 
@@ -74,7 +88,7 @@ Each frame on the stream is preceded by a 4-byte big-endian `u32` payload length
 
 ## Peer-Relayed Encrypted Call Forwarding
 
-Source: [`crates/chat/src/call.rs`](../crates/chat/src/call.rs) (`MediaRelayRouter`), [`crates/chat/src/libp2p/mod.rs`](../crates/chat/src/libp2p/mod.rs) (`handle_incoming_media_frame`)
+Source: [`crates/chat/src/call.rs`](../crates/chat/src/call.rs) (`MediaRelayRouter`), [`crates/chat/src/libp2p/media_plane.rs`](../crates/chat/src/libp2p/media_plane.rs) (`handle_inbound_lane_frame`)
 
 In decentralized networks, two call participants (A and C) often cannot connect directly due to strict/symmetric NATs or firewalls, even when both can reach a mutual call member (B).
 
@@ -123,7 +137,7 @@ Source: [`crates/chat/native/macos_av.m`](../crates/chat/native/macos_av.m), [`c
 
 - **macOS AVFoundation Capture:** Opens the camera at `1280×720` (falling back to `640×480` → `352×288`) and runs an **aspect-ratio-preserving center crop + bilinear BGRA→RGB24 scaler** to the selected resolution preset (`160×120`, `320×240`, `640×360` default, or `1280×720`) with zero face stretching. The capture loop paces frames against an `Instant` deadline (sleeping only the remaining interval) and polls AVFoundation every 8 ms to minimize frame-timing jitter.
 - **Live Settings Updates:** Adjusting resolution, FPS, or mirror updates `NativeCameraTestHandle` and `NativeCallMediaHandle` in place without restarting the camera session.
-- **Off-Thread Latest-Frame-Wins JPEG Compression:** Local self-preview updates immediately with zero encoding delay, while outbound network encoding runs on a dedicated latest-frame-wins background worker thread (`streuen-video-encoder`)—and is skipped completely when no other connected call peers are present. Outbound frames use pure-Rust `JpegEncoder` (`150–2000 kbps` maps to JPEG quality `55–88`), reducing a `640×360` frame from ~691 KB raw RGB24 to ~15–35 KB.
+- **Off-Thread Latest-Frame-Wins JPEG Compression & Decoding:** Local self-preview updates immediately with zero encoding delay, while outbound network encoding runs on a dedicated latest-frame-wins background worker thread (`streuen-video-encoder`)—and is skipped completely when no other connected call peers are present. Outbound frames use pure-Rust `JpegEncoder` (`150–2000 kbps` maps to JPEG quality `55–88`), reducing a `640×360` frame from ~691 KB raw RGB24 to ~15–35 KB. Inbound remote JPEGs are decoded on a matching dedicated `streuen-video-decoder` thread (per-sender latest-frame-wins with round-robin fairness) so decoding never delays the Audio or Video network loops.
 - **GPU Rendering (`chat-gui`):** `chat-gui` tracks lightweight monotonic frame generation counters (`active_call_light`, `camera_test_status_if_changed`) on a 60 Hz fast-path poll so it never re-decrypts chat history or clones unchanged RGB buffers; changed frames convert RGB24→BGRA `RenderImage` and explicitly drop superseded textures via `window.drop_image` to prevent GPU atlas leaks.
 
 ---
@@ -145,7 +159,8 @@ Source: [`crates/chat/native/macos_av.m`](../crates/chat/native/macos_av.m), [`c
 | Component | File | Automated Tests |
 | :--- | :--- | :--- |
 | Binary wire codec & relay router | [`crates/chat/src/call.rs`](../crates/chat/src/call.rs) | `media_frame_wire_binary_codec_roundtrip`, `media_relay_router_dedup_ordering_and_topology_selection` |
-| Persistent media streams | [`crates/chat/src/libp2p/media_stream.rs`](../crates/chat/src/libp2p/media_stream.rs) | `end_to_end_voice_video_channel_invite_join_e2ee_media_and_drop`, `end_to_end_three_peer_relayed_encrypted_call_over_persistent_streams` |
+| Persistent media stream handoff | [`crates/chat/src/libp2p/media_stream.rs`](../crates/chat/src/libp2p/media_stream.rs) | `end_to_end_voice_video_channel_invite_join_e2ee_media_and_drop`, `end_to_end_three_peer_relayed_encrypted_call_over_persistent_streams` |
+| Independent Audio/Video loops, `MediaKeyCache` & off-loop decoder | [`crates/chat/src/libp2p/media_plane.rs`](../crates/chat/src/libp2p/media_plane.rs) | `media_key_cache_isolates_crypto_and_identity_from_local_store`, `inbound_video_decoder_decodes_off_loop_and_updates_call_registry`, `independent_media_loops_deliver_frames_while_local_store_is_locked` |
 | Adaptive jitter buffer & JPEG codec | [`crates/chat/src/media.rs`](../crates/chat/src/media.rs) | `adaptive_audio_jitter_buffer_reorders_and_conceals_loss`, `mulaw_codec_dsp_audio_mixer_and_video_pattern_roundtrip` |
 | macOS HD camera capture | [`crates/chat/native/macos_av.m`](../crates/chat/native/macos_av.m) | Compiled via `crates/chat/build.rs` on macOS |
 | GPUI video texture bridge | [`crates/chat-gui/src/video.rs`](../crates/chat-gui/src/video.rs) | `converts_valid_rgb_frame_to_render_image`, `rejects_invalid_rgb_frame` |

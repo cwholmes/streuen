@@ -1,5 +1,6 @@
 #![allow(unreachable_code)]
 
+use futures_channel::mpsc::UnboundedSender;
 use libp2p::{
     Multiaddr, PeerId, autonat,
     core::{Endpoint, transport::PortUse},
@@ -13,7 +14,9 @@ use libp2p::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use libp2p::{mdns, upnp};
-use streuen_storage::{ChannelKind, ConversationId, MailboxEnvelope, MessageBlock, UserId};
+use streuen_storage::{
+    ChannelKind, ContentHash, ConversationId, MailboxEnvelope, MessageBlock, UserId,
+};
 
 use std::{
     collections::VecDeque,
@@ -23,7 +26,9 @@ use std::{
 
 use crate::call::{CallSignalAction, EncryptedMediaKind};
 use crate::discovery::{ContactTicket, PairingTicket};
-use crate::libp2p::media_stream::MediaStreamBehaviour;
+use crate::libp2p::media_stream::{
+    MediaStreamBehaviour, MediaStreamLifecycle, MediaStreamOpener,
+};
 use crate::libp2p::protocol::{SyncRequest, SyncResponse};
 
 #[derive(NetworkBehaviour)]
@@ -48,6 +53,9 @@ impl ChatBehaviour {
     pub fn new(
         keypair: &Keypair,
         relay_client: Option<relay::client::Behaviour>,
+        media_opener: MediaStreamOpener,
+        audio_lifecycle_tx: UnboundedSender<MediaStreamLifecycle>,
+        video_lifecycle_tx: UnboundedSender<MediaStreamLifecycle>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let local_peer_id = keypair.public().to_peer_id();
 
@@ -86,7 +94,11 @@ impl ChatBehaviour {
 
         Ok(Self {
             request_response,
-            media_stream: MediaStreamBehaviour::new(),
+            media_stream: MediaStreamBehaviour::new(
+                media_opener,
+                audio_lifecycle_tx,
+                video_lifecycle_tx,
+            ),
             relay_client: relay_client.into(),
             kad: Some(kad).into(),
             rendezvous,
@@ -136,6 +148,11 @@ pub enum ToChat {
         media_kind: EncryptedMediaKind,
         payload: Vec<u8>,
     },
+    RequestMissingMediaKey {
+        peer: PeerId,
+        conversation_id: ConversationId,
+        key_id: ContentHash,
+    },
     SyncAllPeers,
     PublishPrivateDiscovery {
         rendezvous_peer: Option<PeerId>,
@@ -182,6 +199,11 @@ pub enum ChatToSwarm {
         conversation_id: ConversationId,
         media_kind: EncryptedMediaKind,
         payload: Vec<u8>,
+    },
+    RequestMissingMediaKey {
+        peer: PeerId,
+        conversation_id: ConversationId,
+        key_id: ContentHash,
     },
     SyncAllPeers,
     PublishPrivateDiscovery {
@@ -325,6 +347,15 @@ impl NetworkBehaviour for InnerChatBehavior {
                     conversation_id,
                     media_kind,
                     payload,
+                }),
+                ToChat::RequestMissingMediaKey {
+                    peer,
+                    conversation_id,
+                    key_id,
+                } => ToSwarm::GenerateEvent(ChatToSwarm::RequestMissingMediaKey {
+                    peer,
+                    conversation_id,
+                    key_id,
                 }),
                 ToChat::SyncAllPeers => ToSwarm::GenerateEvent(ChatToSwarm::SyncAllPeers),
                 ToChat::PublishPrivateDiscovery {

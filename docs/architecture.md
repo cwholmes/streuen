@@ -11,7 +11,7 @@
 | Message logs, Merkle DAG & CRDT state | [Storage & Data Model](#storage--data-model) · [Deep Dive](./data-model-and-storage.md) | [`crates/storage/src/dag.rs`](../crates/storage/src/dag.rs), [`store.rs`](../crates/storage/src/store.rs) |
 | Post-quantum E2EE & at-rest encryption | [Cryptography & Security](#cryptography--security) · [Deep Dive](./security-and-encryption.md) | [`crates/storage/src/crypto.rs`](../crates/storage/src/crypto.rs) |
 | libp2p transports, tickets & discovery | [Networking & Protocols](#networking--protocols) · [Deep Dive](./networking.md) | [`crates/chat/src/libp2p/mod.rs`](../crates/chat/src/libp2p/mod.rs), [`discovery.rs`](../crates/chat/src/discovery.rs) |
-| Persistent media streams, peer relaying & jitter buffer | [Voice & Video Calls](#real-time-voice--video-calls) · [Deep Dive](./voice-and-video-calls.md) | [`crates/chat/src/libp2p/media_stream.rs`](../crates/chat/src/libp2p/media_stream.rs), [`call.rs`](../crates/chat/src/call.rs), [`media.rs`](../crates/chat/src/media.rs) |
+| Persistent media streams, independent media loops & jitter buffer | [Voice & Video Calls](#real-time-voice--video-calls) · [Deep Dive](./voice-and-video-calls.md) | [`crates/chat/src/libp2p/media_plane.rs`](../crates/chat/src/libp2p/media_plane.rs), [`media_stream.rs`](../crates/chat/src/libp2p/media_stream.rs), [`call.rs`](../crates/chat/src/call.rs), [`media.rs`](../crates/chat/src/media.rs) |
 | Native Desktop UI (GPUI + Light/Dark themes) | [Frontend Clients](#frontend-clients) | [`crates/chat-gui/src/`](../crates/chat-gui/src/) |
 | Terminal UI (Ratatui) & Web UI (Yew/WASM) | [Frontend Clients](#frontend-clients) | [`crates/chat-cli/src/`](../crates/chat-cli/src/), [`crates/chat-web/src/`](../crates/chat-web/src/) |
 | Future upgrades, rationale & trade-offs | [Future Improvements](./future-improvements.md) | [`docs/future-improvements.md`](./future-improvements.md) |
@@ -32,9 +32,9 @@ flowchart TB
 
     subgraph Core["Core Engine — crates/chat (streuen-chat)"]
         APP["ChatApp\nContacts, Channels, Calls, Media"]
-        MEDIA["Native Media Engine\ncpal Audio + Jitter Buffer + AVFoundation Video"]
-        SWARM["libp2p Swarm (ChatBehaviour)\n/streuen/sync/0.1.0 (CBOR)\n/streuen/media-audio/0.1.0 (Binary Stream)\n/streuen/media-video/0.1.0 (Binary Stream)"]
-        ROUTER["MediaRelayRouter\nLoop-Free E2EE Call Relaying"]
+        MEDIA["Native Media Engine\ncpal Audio + Jitter Buffer + AVFoundation Video\nstreuen-video-encoder / streuen-video-decoder"]
+        MPLANE["Independent Audio & Video Loops (media_plane.rs)\nPer-Peer Stream Writers/Readers + MediaKeyCache RwLock\nLoop-Free E2EE MediaRelayRouter"]
+        SWARM["libp2p Control Swarm (ChatBehaviour)\n/streuen/sync/0.1.0 (CBOR)\nStream Handoff: /media-audio/0.1.0 & /media-video/0.1.0"]
     end
 
     subgraph Storage["Persistence — crates/storage (streuen-storage)"]
@@ -46,10 +46,13 @@ flowchart TB
     WEB --> APP
     APP <--> MEDIA
     APP <--> STORE
-    APP -- "ToChat commands" --> SWARM
+    APP -- "ToChat control commands" --> SWARM
+    MEDIA <--> MPLANE
+    SWARM -- "Handed-off libp2p::Stream" --> MPLANE
     SWARM -- "ToApp events" --> APP
-    SWARM <--> ROUTER
+    MPLANE -- "AudioMixer / CallRegistry / ToApp" --> APP
     SWARM <--> PEERS(("Remote Peers\n(libp2p Network)"))
+    MPLANE <--> PEERS
 ```
 
 ---
@@ -115,31 +118,32 @@ Streuen runs a single libp2p swarm per node combining:
 
 *Full specification: [`docs/voice-and-video-calls.md`](./voice-and-video-calls.md)*
 
-- **Persistent Binary Streams:** Voice and video travel on separate long-lived substreams (`MediaStreamBehaviour`) with zero per-packet stream negotiation or ACK overhead and bounded drop-oldest queues (`4` audio / `2` video frames) to prevent latency buildup.
-- **Peer-Relayed E2EE Forwarding:** Call members advertise their directly connected peers (`direct_peers`). When two participants cannot connect directly (e.g., behind strict NATs), a mutually connected call member forwards their already-encrypted `MediaFrameWire` packets untouched (`hop_count < max_hops`) while `MediaRelayRouter` deduplicates packets in O(1) time and drops stale video frames.
+- **Independent Audio & Video Loops (`media_plane.rs`):** `MediaStreamBehaviour` negotiates persistent `/streuen/media-audio/0.1.0` and `/streuen/media-video/0.1.0` substreams lazily and hands the raw `libp2p::Stream` handles directly to dedicated Audio and Video async loops with per-peer writer/reader tasks and bounded drop-oldest queues (`4` audio / `2` video frames). Hot-path E2EE encryption, decryption, and device authorization use a read-optimized `MediaKeyCache` (`RwLock`) so real-time media never stalls behind `run_swarm_loop` sync bursts or `LocalStore` disk persistence.
+- **Peer-Relayed E2EE Forwarding:** Call members advertise their directly connected peers (`direct_peers`). When two participants cannot connect directly (e.g., behind strict NATs), a mutually connected call member forwards their already-encrypted `MediaFrameWire` packets untouched (`hop_count < max_hops`) inside the matching lane loop while `MediaRelayRouter` deduplicates packets in O(1) time and drops stale video frames.
 - **20 ms Audio & Adaptive Jitter Buffer:** Audio is captured in 20 ms frames (50 pkt/s), processed through DSP (gain, high-pass noise suppression, acoustic echo ducking, AGC, VAD), and mixed per remote peer through a sequence-ordered adaptive jitter buffer (`40–160 ms` target delay, RFC 3550 EWMA estimation, smooth PLC fade-out, and `260 ms` drift cap).
-- **HD Video Capture & JPEG Compression:** macOS AVFoundation captures at `1280×720` with aspect-preserving center-crop bilinear scaling down to the chosen preset (`160×120` to `1280×720`) and compresses call frames with bitrate-scaled JPEG before AES-256-GCM encryption.
+- **HD Video Capture & Off-Loop JPEG Compression/Decoding:** macOS AVFoundation captures at `1280×720` with aspect-preserving center-crop bilinear scaling down to the chosen preset (`160×120` to `1280×720`), compresses outbound frames on a dedicated latest-frame-wins `streuen-video-encoder` thread, and decodes inbound remote JPEGs on a dedicated per-sender latest-frame-wins `streuen-video-decoder` thread.
 
 ---
 
 ## Command & Event Flow
 
-UI frontends never lock or mutate the libp2p swarm directly. Instead, `ChatApp` bridges the UI and background swarm loop asynchronously:
+UI frontends never lock or mutate the libp2p swarm directly. Control-plane actions flow through `InnerChatBehavior` to `run_swarm_loop`, while live call audio and video bypass `run_swarm_loop` entirely via `MediaPlaneHandle` and handed-off `libp2p::Stream` tasks:
 
 ```mermaid
 sequenceDiagram
     participant UI as Frontend (GUI / CLI / Web)
-    participant App as ChatApp
-    participant Swarm as libp2p Swarm Loop
-    participant Media as MediaStreamBehaviour
+    participant App as ChatApp / Capture
+    participant Swarm as Control Swarm Loop
+    participant Media as Audio & Video Loops
 
-    UI->>App: send_text_message / join_call / media action
+    UI->>App: send_text_message / join_call
     App->>Swarm: chat_dispatch(ToChat::...) via InnerChatBehavior
-    Swarm->>Media: send_frame_to_peers (persistent binary stream)
-    Media-->>Swarm: MediaStreamEvent::FrameReceived
-    Swarm->>Swarm: Dedup / Relay / Decrypt / AudioMixer
+    Swarm-->>Media: Hand off opened libp2p::Stream (once per peer/lane)
+    App->>Media: send_audio / send_video (bypasses Swarm & LocalStore)
+    Media->>Media: Encrypt (MediaKeyCache) / Relay / Decrypt / AudioMixer / VideoDecoder
     Swarm-->>App: emit(ToApp::...) via unbounded channel
-    UI->>App: drain_events() (~30 FPS poll)
+    Media-->>App: emit(ToApp::CallMediaUpdated / AudioFrameReceived)
+    UI->>App: drain_events() & active_call_light() (60 Hz in chat-gui)
 ```
 
 ---
