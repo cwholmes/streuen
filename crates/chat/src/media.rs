@@ -5,9 +5,8 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
 };
 
-use libp2p::PeerId;
 use serde::{Deserialize, Serialize};
-use streuen_storage::{MediaSettings, now_ms};
+use streuen_storage::{MediaSettings, PeerId, now_ms};
 
 /// Duration of each captured/transmitted voice frame in milliseconds (20 ms = 50 pkt/s).
 pub const AUDIO_FRAME_DURATION_MS: usize = 20;
@@ -2067,9 +2066,7 @@ mod native_impl {
             }
 
             let host = cpal::default_host();
-            let loopback_peer = libp2p::identity::Keypair::generate_ed25519()
-                .public()
-                .to_peer_id();
+            let loopback_peer = PeerId::random();
             let mixer = Arc::new(Mutex::new(AudioMixer::new(48_000)));
             let settings_arc = Arc::new(Mutex::new(settings.clone()));
             let deafened = Arc::new(AtomicBool::new(settings.output_deafened));

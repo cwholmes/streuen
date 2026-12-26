@@ -7,15 +7,14 @@ use crate::{
     ui::{self, ActiveTab, Handler},
 };
 
-use libp2p::multiaddr::Protocol;
 use ratatui::DefaultTerminal;
 use streuen_call_ui::{
     BoxedStandaloneBackend, CallCommand, CallCommandSink, CallDataSource, CallWindowConfig,
     CallWindowController, CallWindowTheme, FnCommandSink, PopOutOutcome,
     StandaloneCallWindowBackend, UnsupportedCallWindowBackend,
 };
-use streuen_chat::{ContactTicket, PairingTicket, app::ToChat};
-use streuen_storage::{FileStorage, StorageBackend, UserId};
+use streuen_chat::{ContactTicket, NetworkAddr, PairingTicket, app::ToChat};
+use streuen_storage::{FileStorage, PeerId, StorageBackend, UserId};
 
 /// Application.
 pub struct App {
@@ -76,25 +75,8 @@ impl App {
 
     /// Run the application's main loop.
     pub async fn run(mut self, mut terminal: DefaultTerminal) -> color_eyre::Result<()> {
-        let bootstrap_peers = [
-            "QmNnooDu7bfjPFoTZYxMNLWUQJyrVwtbZg5gBMjTezGAJN",
-            "QmQCU2EcMqAqQPR2i9bChDtGNJchTbq5TbXJJ16u19uLTa",
-            "QmbLHAnMoJPWSCR5Zhtx6BHJX9KiKNN6tpvbUcqanj75Nb",
-            "QmcZf59bWwK5XFi76CZX8cbJ4BhTzzA3gU1ZjYZcYW3dwt",
-        ];
-
-        let bootstrap_addrs: Vec<libp2p::Multiaddr> = bootstrap_peers
-            .iter()
-            .filter_map(|peer| format!("/dnsaddr/bootstrap.libp2p.io/p2p/{peer}").parse().ok())
-            .collect();
-        self.chat_app
-            .chat_dispatch(ToChat::AddBootstrapPeers(bootstrap_addrs));
-
-        // Listen on all interfaces and whatever port the OS assigns.
-        self.chat_app
-            .chat_dispatch(ToChat::ListenOn("/ip4/0.0.0.0/udp/0/quic-v1".parse()?));
-        self.chat_app
-            .chat_dispatch(ToChat::ListenOn("/ip4/0.0.0.0/tcp/0".parse()?));
+        // Start default bootstrap peers & listeners for the configured network backend.
+        self.chat_app.start_default_networking();
 
         while self.running {
             terminal.draw(|frame| frame.render_widget(&self.ui_state, frame.area()))?;
@@ -194,10 +176,10 @@ impl App {
                     self.chat_app.pair_with_ticket(pairing_ticket);
                     self.ui_state
                         .set_status("Redeeming pairing ticket & syncing account...".to_string());
-                } else if let Ok(addr) = libp2p::Multiaddr::from_str(input) {
+                } else if let Ok(addr) = NetworkAddr::from_str(input) {
                     self.chat_app.chat_dispatch(ToChat::DialAddr(addr.clone()));
                     self.ui_state.set_status(format!("Dialing {addr}"));
-                } else if let Ok(peer_id) = libp2p::PeerId::from_str(input) {
+                } else if let Ok(peer_id) = PeerId::from_str(input) {
                     self.chat_app.chat_dispatch(ToChat::Connect(peer_id));
                     self.ui_state.set_status(format!("Connecting to {peer_id}"));
                 } else {
@@ -229,11 +211,8 @@ impl App {
                         }
                         Err(e) => self.ui_state.set_status(format!("Add contact failed: {e}")),
                     }
-                } else if let Ok(addr) = libp2p::Multiaddr::from_str(target_trimmed) {
-                    let peer_id = addr.iter().find_map(|p| match p {
-                        Protocol::P2p(pid) => Some(pid),
-                        _ => None,
-                    });
+                } else if let Ok(addr) = NetworkAddr::from_str(target_trimmed) {
+                    let peer_id = addr.embedded_peer_id();
                     let uid_str = peer_id
                         .map(|p| p.to_base58())
                         .unwrap_or_else(|| target_trimmed.to_string());
@@ -263,7 +242,7 @@ impl App {
                         }
                         Err(e) => self.ui_state.set_status(format!("Invalid address: {e}")),
                     }
-                } else if let Ok(peer_id) = libp2p::PeerId::from_str(target_trimmed) {
+                } else if let Ok(peer_id) = PeerId::from_str(target_trimmed) {
                     match UserId::from_str(&peer_id.to_base58()) {
                         Ok(uid) => {
                             let name = if nick_trimmed.is_empty() {

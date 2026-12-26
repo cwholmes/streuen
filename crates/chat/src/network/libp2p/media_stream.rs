@@ -11,9 +11,11 @@ use libp2p::swarm::{
     NetworkBehaviour, NotifyHandler, SubstreamProtocol, THandler, THandlerInEvent,
     THandlerOutEvent, ToSwarm, handler::ConnectionEvent,
 };
-use libp2p::{Multiaddr, PeerId, Stream, StreamProtocol};
+use libp2p::{Multiaddr, PeerId as Libp2pPeerId, Stream, StreamProtocol};
 
 use crate::call::MediaLane;
+use crate::network::MediaStreamLifecycle;
+use crate::network::libp2p::from_libp2p_peer_id;
 
 /// Persistent binary media stream protocol for low-latency voice.
 pub const MEDIA_AUDIO_PROTOCOL: StreamProtocol = StreamProtocol::new("/streuen/media-audio/0.1.0");
@@ -21,25 +23,10 @@ pub const MEDIA_AUDIO_PROTOCOL: StreamProtocol = StreamProtocol::new("/streuen/m
 /// Persistent binary media stream protocol for video frames (isolated from voice to prevent HOL blocking).
 pub const MEDIA_VIDEO_PROTOCOL: StreamProtocol = StreamProtocol::new("/streuen/media-video/0.1.0");
 
-/// Maximum outbound audio frames buffered per peer before dropping the oldest frame (~80 ms at 20 ms/frame).
-pub const MAX_AUDIO_QUEUE_FRAMES: usize = 4;
-
-/// Maximum outbound video frames buffered per peer before dropping the oldest frame (keeps video fresh).
-pub const MAX_VIDEO_QUEUE_FRAMES: usize = 2;
-
-impl MediaLane {
-    pub fn protocol(self) -> StreamProtocol {
-        match self {
-            Self::Audio => MEDIA_AUDIO_PROTOCOL,
-            Self::Video => MEDIA_VIDEO_PROTOCOL,
-        }
-    }
-
-    pub fn max_outbound_queue(self) -> usize {
-        match self {
-            Self::Audio => MAX_AUDIO_QUEUE_FRAMES,
-            Self::Video => MAX_VIDEO_QUEUE_FRAMES,
-        }
+fn protocol_for_lane(lane: MediaLane) -> StreamProtocol {
+    match lane {
+        MediaLane::Audio => MEDIA_AUDIO_PROTOCOL,
+        MediaLane::Video => MEDIA_VIDEO_PROTOCOL,
     }
 }
 
@@ -80,7 +67,7 @@ impl UpgradeInfo for MediaOutboundUpgrade {
     type InfoIter = std::iter::Once<StreamProtocol>;
 
     fn protocol_info(&self) -> Self::InfoIter {
-        std::iter::once(self.0.protocol())
+        std::iter::once(protocol_for_lane(self.0))
     }
 }
 
@@ -94,19 +81,11 @@ impl OutboundUpgrade<Stream> for MediaOutboundUpgrade {
     }
 }
 
-/// Stream handoff event pushed directly from `MediaStreamBehaviour` to the independent
-/// Audio or Video lane loop—bypassing `run_swarm_loop` for the entire lifetime of the call.
-pub enum MediaStreamLifecycle {
-    InboundOpened { peer_id: PeerId, stream: Stream },
-    OutboundOpened { peer_id: PeerId, stream: Stream },
-    OutboundFailed { peer_id: PeerId },
-}
-
-/// Cloneable handle used by the independent Audio and Video loops to lazily request
+/// Cloneable handle used by `Libp2pHandle::open_media_stream` to lazily request
 /// outbound `/streuen/media-audio/0.1.0` or `/streuen/media-video/0.1.0` substreams.
 #[derive(Clone, Default)]
 pub struct MediaStreamOpener {
-    queue: Arc<Mutex<VecDeque<(PeerId, MediaLane)>>>,
+    queue: Arc<Mutex<VecDeque<(Libp2pPeerId, MediaLane)>>>,
     waker: Arc<Mutex<Option<Waker>>>,
 }
 
@@ -115,7 +94,7 @@ impl MediaStreamOpener {
         Self::default()
     }
 
-    pub fn request_outbound(&self, peer_id: PeerId, lane: MediaLane) {
+    pub fn request_outbound(&self, peer_id: Libp2pPeerId, lane: MediaLane) {
         self.queue.lock().unwrap().push_back((peer_id, lane));
         let waker = self.waker.lock().unwrap().take();
         if let Some(waker) = waker {
@@ -279,12 +258,12 @@ impl ConnectionHandler for MediaStreamHandler {
 
 /// `NetworkBehaviour` that negotiates persistent `/streuen/media-audio/0.1.0` and
 /// `/streuen/media-video/0.1.0` substreams and immediately hands the opened `libp2p::Stream`
-/// handles to independent Audio and Video async event loops.
+/// handles (boxed as [`crate::network::BoxedMediaStream`]) to independent Audio and Video loops.
 pub struct MediaStreamBehaviour {
     opener: MediaStreamOpener,
     audio_lifecycle_tx: UnboundedSender<MediaStreamLifecycle>,
     video_lifecycle_tx: UnboundedSender<MediaStreamLifecycle>,
-    connected_peers: HashMap<PeerId, usize>,
+    connected_peers: HashMap<Libp2pPeerId, usize>,
 }
 
 impl MediaStreamBehaviour {
@@ -316,7 +295,7 @@ impl NetworkBehaviour for MediaStreamBehaviour {
     fn handle_established_inbound_connection(
         &mut self,
         _connection_id: ConnectionId,
-        _peer: PeerId,
+        _peer: Libp2pPeerId,
         _local_addr: &Multiaddr,
         _remote_addr: &Multiaddr,
     ) -> Result<THandler<Self>, ConnectionDenied> {
@@ -326,7 +305,7 @@ impl NetworkBehaviour for MediaStreamBehaviour {
     fn handle_established_outbound_connection(
         &mut self,
         _connection_id: ConnectionId,
-        _peer: PeerId,
+        _peer: Libp2pPeerId,
         _addr: &Multiaddr,
         _role_override: Endpoint,
         _port_use: PortUse,
@@ -353,25 +332,34 @@ impl NetworkBehaviour for MediaStreamBehaviour {
 
     fn on_connection_handler_event(
         &mut self,
-        peer_id: PeerId,
+        peer_id: Libp2pPeerId,
         _connection_id: ConnectionId,
         event: THandlerOutEvent<Self>,
     ) {
+        let Ok(app_peer) = from_libp2p_peer_id(peer_id) else {
+            return;
+        };
         match event {
             MediaHandlerOut::InboundOpened { lane, stream } => {
                 let _ = self
                     .lifecycle_tx(lane)
-                    .unbounded_send(MediaStreamLifecycle::InboundOpened { peer_id, stream });
+                    .unbounded_send(MediaStreamLifecycle::InboundOpened {
+                        peer_id: app_peer,
+                        stream: Box::new(stream),
+                    });
             }
             MediaHandlerOut::OutboundOpened { lane, stream } => {
                 let _ = self
                     .lifecycle_tx(lane)
-                    .unbounded_send(MediaStreamLifecycle::OutboundOpened { peer_id, stream });
+                    .unbounded_send(MediaStreamLifecycle::OutboundOpened {
+                        peer_id: app_peer,
+                        stream: Box::new(stream),
+                    });
             }
             MediaHandlerOut::OutboundFailed { lane } => {
                 let _ = self
                     .lifecycle_tx(lane)
-                    .unbounded_send(MediaStreamLifecycle::OutboundFailed { peer_id });
+                    .unbounded_send(MediaStreamLifecycle::OutboundFailed { peer_id: app_peer });
             }
         }
     }
@@ -393,9 +381,13 @@ impl NetworkBehaviour for MediaStreamBehaviour {
                     }
                     // Peer disconnected before substream could open; immediately release
                     // the lane loop's `Opening` state so it never stalls.
-                    let _ = self
-                        .lifecycle_tx(lane)
-                        .unbounded_send(MediaStreamLifecycle::OutboundFailed { peer_id });
+                    if let Ok(app_peer) = from_libp2p_peer_id(peer_id) {
+                        let _ = self
+                            .lifecycle_tx(lane)
+                            .unbounded_send(MediaStreamLifecycle::OutboundFailed {
+                                peer_id: app_peer,
+                            });
+                    }
                 }
                 None => {
                     *self.opener.waker.lock().unwrap() = Some(cx.waker().clone());

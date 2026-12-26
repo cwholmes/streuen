@@ -16,6 +16,9 @@ pub enum StorageError {
     #[error("invalid public key encoding: {0}")]
     InvalidPublicKey(String),
 
+    #[error("invalid peer id: {0}")]
+    InvalidPeerId(String),
+
     #[error("invalid keypair encoding: {0}")]
     InvalidKeypair(String),
 

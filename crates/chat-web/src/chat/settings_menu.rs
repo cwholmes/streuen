@@ -1,10 +1,9 @@
 use std::str::FromStr;
 
-use libp2p::PeerId;
-use streuen_chat::{ContactTicket, DeviceInventory, PairingTicket};
+use streuen_chat::{ContactTicket, DeviceInventory, NetworkAddr, PairingTicket};
 use streuen_storage::{
-    MediaSettings, SUPPORTED_SAMPLE_RATES, SUPPORTED_VIDEO_BITRATES_KBPS, SUPPORTED_VIDEO_FPS,
-    UserId, VideoResolution,
+    MediaSettings, PeerId, SUPPORTED_SAMPLE_RATES, SUPPORTED_VIDEO_BITRATES_KBPS,
+    SUPPORTED_VIDEO_FPS, UserId, VideoResolution,
 };
 use web_sys::{HtmlInputElement, HtmlSelectElement};
 use yew::prelude::*;
@@ -30,7 +29,7 @@ pub struct SettingsMenuProps {
     pub media_settings: MediaSettings,
     pub device_inventory: DeviceInventory,
     pub on_close: Callback<()>,
-    pub bootstrap: Callback<libp2p::Multiaddr>,
+    pub bootstrap: Callback<NetworkAddr>,
     pub connect: Callback<PeerId>,
     pub add_contact: Callback<ContactTicket>,
     pub redeem_pairing: Callback<PairingTicket>,
@@ -88,9 +87,9 @@ impl Component for SettingsMenu {
                     ctx.props().add_contact.emit(ticket);
                 } else if let Ok(ticket) = PairingTicket::decode(input) {
                     ctx.props().redeem_pairing.emit(ticket);
-                } else if let Ok(addr) = libp2p::Multiaddr::from_str(input) {
+                } else if let Ok(addr) = NetworkAddr::from_str(input) {
                     ctx.props().bootstrap.emit(addr);
-                } else if let Ok(peer_id) = libp2p::PeerId::from_str(input) {
+                } else if let Ok(peer_id) = PeerId::from_str(input) {
                     ctx.props().connect.emit(peer_id);
                 }
                 self.connect_string.clear();

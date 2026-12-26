@@ -1,25 +1,25 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use libp2p::{Multiaddr, PeerId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use streuen_storage::UserId;
+use streuen_storage::{PeerId, UserId};
 
 use crate::app::error::ChatAppError;
+use crate::network::NetworkAddr;
 
 pub const CONTACT_TICKET_PREFIX: &str = "streuen://contact/";
 pub const PAIRING_TICKET_PREFIX: &str = "streuen://pair/";
 
 /// Shareable invite/contact ticket (suitable for copy/paste links or QR codes).
 ///
-/// Encodes the user's Root `UserId`, a current device `PeerId`, connection hints (`Multiaddr`s),
+/// Encodes the user's Root `UserId`, a current device `PeerId`, connection hints (`NetworkAddr`s),
 /// and a one-time invite secret used to derive private rotating rendezvous topics.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContactTicket {
     pub user_id: UserId,
     pub device_peer_id: PeerId,
     pub display_name: String,
-    pub addrs: Vec<Multiaddr>,
+    pub addrs: Vec<NetworkAddr>,
     pub invite_secret: [u8; 16],
 }
 
@@ -28,7 +28,7 @@ impl ContactTicket {
         user_id: UserId,
         device_peer_id: PeerId,
         display_name: String,
-        addrs: Vec<Multiaddr>,
+        addrs: Vec<NetworkAddr>,
     ) -> Result<Self, ChatAppError> {
         let mut invite_secret = [0u8; 16];
         getrandom::fill(&mut invite_secret)
@@ -71,7 +71,7 @@ impl ContactTicket {
 pub struct PairingTicket {
     pub user_id: UserId,
     pub host_peer_id: PeerId,
-    pub addrs: Vec<Multiaddr>,
+    pub addrs: Vec<NetworkAddr>,
     pub pairing_secret: [u8; 32],
     pub expires_at_ms: u64,
 }
@@ -80,7 +80,7 @@ impl PairingTicket {
     pub fn new(
         user_id: UserId,
         host_peer_id: PeerId,
-        addrs: Vec<Multiaddr>,
+        addrs: Vec<NetworkAddr>,
         ttl_ms: u64,
     ) -> Result<Self, ChatAppError> {
         let mut pairing_secret = [0u8; 32];

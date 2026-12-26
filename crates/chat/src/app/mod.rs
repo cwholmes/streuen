@@ -12,22 +12,21 @@ use std::sync::{
 use std::sync::Condvar;
 
 use futures_channel::mpsc::{self, UnboundedReceiver};
-use libp2p::{Multiaddr, PeerId};
 use streuen_storage::{
     AccountStateView, ChannelInfo, ChannelKind, ContactRecord, ConversationId, IdentityChain,
-    LocalStore, MailboxEnvelope, MailboxStore, MediaSettings, MemoryStorage, MessageBlock,
-    MessagePayload, StorageBackend, UserId, now_ms,
+    LocalStore, MailboxEnvelope, MailboxStore, MediaSettings, MessageBlock, MessagePayload,
+    PeerId, StorageBackend, UserId, now_ms,
 };
+#[cfg(feature = "libp2p-backend")]
+use streuen_storage::MemoryStorage;
 
 use crate::call::{
     ActiveCallSnapshot, CallParticipant, CallReadHandle, CallRegistry, CallSignalAction,
     EncryptedMediaKind, LocalCallSession, VideoFrame,
 };
 use crate::discovery::{ContactTicket, PairingTicket};
-use crate::libp2p::behaviour::InnerChatBehavior;
-pub use crate::libp2p::behaviour::ToChat;
-use crate::libp2p::media_plane::{MediaKeyCache, MediaPlaneHandle};
-use crate::libp2p::{ActivePairing, SharedSwarmState};
+pub use crate::engine::ToChat;
+use crate::engine::{ActivePairing, EngineCommandSender, SharedNodeState, start_node_engine};
 use crate::media::{
     AudioMixer, DeviceInventory, encode_video_frame_jpeg, enumerate_media_devices,
 };
@@ -36,17 +35,23 @@ use crate::media::{
     NativeCallMediaHandle, NativeCameraTestHandle, NativeMicTestHandle, OutboundMediaEvent,
     play_speaker_test_tone,
 };
+use crate::media_plane::{MediaKeyCache, MediaPlaneHandle};
+use crate::network::{NetworkAddr, NetworkBackend};
 
 /// Default TTL for a generated device pairing ticket (5 minutes).
 pub const DEFAULT_PAIRING_TTL_MS: u64 = 5 * 60 * 1000;
 
 /// Core Streuen chat application handle combining persistent decentralized storage,
-/// two-tier multi-device identity, peer discovery, and the background libp2p swarm.
+/// two-tier multi-device identity, peer discovery, and a pluggable peer-to-peer [`NetworkBackend`]
+/// (defaulting to libp2p).
 pub struct ChatApp {
+    backend_name: &'static str,
+    default_listen_addrs: Vec<NetworkAddr>,
+    default_bootstrap_addrs: Vec<NetworkAddr>,
     store: Arc<Mutex<LocalStore>>,
     local_peer_id: PeerId,
     media_keys: MediaKeyCache,
-    listen_addrs: Arc<Mutex<Vec<Multiaddr>>>,
+    listen_addrs: Arc<Mutex<Vec<NetworkAddr>>>,
     connected_peers: Arc<Mutex<HashSet<PeerId>>>,
     active_pairing: Arc<Mutex<Option<ActivePairing>>>,
     calls: Arc<Mutex<CallRegistry>>,
@@ -54,7 +59,7 @@ pub struct ChatApp {
     app_tx: mpsc::UnboundedSender<ToApp>,
     app_rx: UnboundedReceiver<ToApp>,
     app_callbacks: Vec<AppCallback>,
-    chat_behavior: InnerChatBehavior,
+    engine_sender: EngineCommandSender,
     media_plane: MediaPlaneHandle,
     video_bitrate_kbps: Arc<AtomicU32>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -68,18 +73,41 @@ pub struct ChatApp {
 }
 
 impl ChatApp {
-    /// Initialize a `ChatApp` backed by in-memory storage (convenient for WASM and tests).
+    /// Initialize a `ChatApp` backed by in-memory storage and the default `libp2p` network backend
+    /// (convenient for WASM and tests).
+    #[cfg(feature = "libp2p-backend")]
     pub fn new(name: String) -> Result<Self, error::ChatAppError> {
         Self::with_storage(name, "default-device".to_string(), Box::new(MemoryStorage::new()))
     }
 
-    /// Initialize a `ChatApp` backed by a persistent `StorageBackend` (e.g., `FileStorage` on native).
+    /// Initialize a `ChatApp` backed by a persistent [`StorageBackend`] and the default `libp2p`
+    /// network backend.
+    #[cfg(feature = "libp2p-backend")]
     pub fn with_storage(
         name: String,
         device_name: String,
         backend: Box<dyn StorageBackend>,
     ) -> Result<Self, error::ChatAppError> {
-        let local_store = LocalStore::load_or_init(name, device_name, backend)?;
+        Self::with_storage_and_backend(
+            name,
+            device_name,
+            backend,
+            crate::network::default_network_backend(),
+        )
+    }
+
+    /// Initialize a `ChatApp` backed by any [`StorageBackend`] and any pluggable [`NetworkBackend`].
+    pub fn with_storage_and_backend(
+        name: String,
+        device_name: String,
+        storage_backend: Box<dyn StorageBackend>,
+        network_backend: Box<dyn NetworkBackend>,
+    ) -> Result<Self, error::ChatAppError> {
+        let backend_name = network_backend.name();
+        let default_listen_addrs = network_backend.default_listen_addrs();
+        let default_bootstrap_addrs = network_backend.default_bootstrap_addrs();
+
+        let local_store = LocalStore::load_or_init(name, device_name, storage_backend)?;
         let device_keypair = local_store.device_keypair().clone();
         let local_peer_id = local_store.device_peer_id();
         let media_keys = MediaKeyCache::from_store(&local_store);
@@ -98,7 +126,7 @@ impl ChatApp {
         let audio_mixer = Arc::new(Mutex::new(AudioMixer::new(sample_rate)));
         let (app_tx, app_rx) = mpsc::unbounded();
 
-        let shared = SharedSwarmState {
+        let shared = SharedNodeState {
             store: store.clone(),
             media_keys: media_keys.clone(),
             listen_addrs: listen_addrs.clone(),
@@ -110,9 +138,13 @@ impl ChatApp {
             app_tx: app_tx.clone(),
         };
 
-        let (chat_behavior, media_plane) = crate::libp2p::run_swarm(device_keypair, shared)?;
+        let (engine_sender, media_plane) =
+            start_node_engine(device_keypair, network_backend, shared)?;
 
         Ok(Self {
+            backend_name,
+            default_listen_addrs,
+            default_bootstrap_addrs,
             store,
             local_peer_id,
             media_keys,
@@ -124,7 +156,7 @@ impl ChatApp {
             app_tx,
             app_rx,
             app_callbacks: Vec::new(),
-            chat_behavior,
+            engine_sender,
             media_plane,
             video_bitrate_kbps: Arc::new(AtomicU32::new(initial_bitrate)),
             #[cfg(not(target_arch = "wasm32"))]
@@ -136,6 +168,22 @@ impl ChatApp {
             #[cfg(not(target_arch = "wasm32"))]
             camera_test: None,
         })
+    }
+
+    /// Name of the active [`NetworkBackend`] (e.g., `"libp2p"`).
+    pub fn backend_name(&self) -> &'static str {
+        self.backend_name
+    }
+
+    /// Start the active network backend's default bootstrap peers and listeners for this platform.
+    pub fn start_default_networking(&mut self) {
+        if !self.default_bootstrap_addrs.is_empty() {
+            let addrs = self.default_bootstrap_addrs.clone();
+            self.chat_dispatch(ToChat::AddBootstrapPeers(addrs));
+        }
+        for addr in self.default_listen_addrs.clone() {
+            self.chat_dispatch(ToChat::ListenOn(addr));
+        }
     }
 
     pub fn current_user(&self) -> users::User {
@@ -163,7 +211,7 @@ impl ChatApp {
         self.store.lock().unwrap().known_identity(user_id).cloned()
     }
 
-    pub fn listen_addrs(&self) -> Vec<Multiaddr> {
+    pub fn listen_addrs(&self) -> Vec<NetworkAddr> {
         self.listen_addrs.lock().unwrap().clone()
     }
 
@@ -224,12 +272,12 @@ impl ChatApp {
         Ok(())
     }
 
-    /// Manually add a direct-message contact (e.g., by `UserId` / `PeerId` and optional `Multiaddr`s).
+    /// Manually add a direct-message contact (e.g., by `UserId` / `PeerId` and optional `NetworkAddr`s).
     pub fn add_manual_contact(
         &mut self,
         user_id: UserId,
         nickname: String,
-        hint_addrs: Vec<Multiaddr>,
+        hint_addrs: Vec<NetworkAddr>,
         dial_peer_id: Option<PeerId>,
     ) -> Result<ContactRecord, error::ChatAppError> {
         let record = ContactRecord {
@@ -986,7 +1034,7 @@ impl ChatApp {
 
             let calls_cb = self.calls.clone();
             let connected_cb = self.connected_peers.clone();
-            let behavior_cb = self.chat_behavior.clone();
+            let engine_cb = self.engine_sender.clone();
             let media_plane_cb = self.media_plane.clone();
             let app_tx_cb = self.app_tx.clone();
             let cid = conversation_id.clone();
@@ -1051,7 +1099,7 @@ impl ChatApp {
                             out
                         };
                         if let Some((m, d, v)) = signal_info {
-                            behavior_cb.send(ToChat::SendCallSignal {
+                            engine_cb.send(ToChat::SendCallSignal {
                                 conversation_id: cid.clone(),
                                 action: CallSignalAction::StateUpdate {
                                     muted: m,
@@ -1249,7 +1297,7 @@ impl ChatApp {
     }
 
     pub fn chat_dispatch(&mut self, event: ToChat) {
-        self.chat_behavior.send(event);
+        self.engine_sender.send(event);
     }
 
     pub fn register_app_handler(&mut self, cb: AppCallback) {
@@ -1269,7 +1317,7 @@ impl ChatApp {
         events
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "libp2p-backend"))]
     pub(crate) fn store_handle_for_test(&self) -> Arc<Mutex<LocalStore>> {
         self.store.clone()
     }
@@ -1284,7 +1332,7 @@ impl Drop for ChatApp {
             self.camera_test = None;
         }
         self.media_plane.shutdown();
-        self.chat_behavior.send(ToChat::Shutdown);
+        self.engine_sender.send(ToChat::Shutdown);
     }
 }
 
@@ -1312,10 +1360,10 @@ impl Clone for AppCallback {
     }
 }
 
-/// Application-level events delivered from the libp2p swarm back to frontends.
+/// Application-level events delivered from the background node engine back to frontends.
 #[derive(Clone, Debug)]
 pub enum ToApp {
-    ListeningOn(Multiaddr),
+    ListeningOn(NetworkAddr),
     PeerConnected(PeerId),
     PeerDisconnected(PeerId),
     IdentitySynced {

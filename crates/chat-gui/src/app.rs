@@ -9,7 +9,6 @@ use gpui::{
     App, ClipboardItem, Context, Entity, FocusHandle, Focusable, KeyBinding, RenderImage,
     ScrollHandle, Subscription, Window, actions, prelude::*,
 };
-use libp2p::{Multiaddr, PeerId, multiaddr::Protocol};
 #[cfg(not(target_arch = "wasm32"))]
 use streuen_call_ui::gpui::GpuiEmbeddedBackend;
 #[cfg(target_arch = "wasm32")]
@@ -19,13 +18,15 @@ use streuen_call_ui::{
     CallWindowTheme, FnCommandSink, PopOutOutcome,
 };
 use streuen_chat::{
-    ActiveCallSnapshot, CallParticipant, ChatApp, ContactTicket, DeviceInventory, PairingTicket,
+    ActiveCallSnapshot, CallParticipant, ChatApp, ContactTicket, DeviceInventory, NetworkAddr,
+    PairingTicket,
     app::{ToApp, ToChat},
 };
 #[cfg(not(target_arch = "wasm32"))]
 use streuen_storage::FileStorage;
 use streuen_storage::{
-    ChannelInfo, ChannelKind, ContactRecord, ConversationId, MediaSettings, MessageBlock, UserId,
+    ChannelInfo, ChannelKind, ContactRecord, ConversationId, MediaSettings, MessageBlock, PeerId,
+    UserId,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -155,7 +156,7 @@ pub struct StreuenApp {
     pub(crate) device_peer_id: PeerId,
     pub(crate) linked_devices: usize,
     pub(crate) connected_peers: usize,
-    pub(crate) listen_addrs: Vec<Multiaddr>,
+    pub(crate) listen_addrs: Vec<NetworkAddr>,
 
     pub(crate) contacts: Vec<ContactRecord>,
     pub(crate) channels: Vec<ChannelInfo>,
@@ -236,24 +237,8 @@ impl StreuenApp {
             let _ = chat_app.create_channel("general".to_string());
         }
 
-        // Dispatch bootstrap peers & listeners (matches chat-cli).
-        let bootstrap_peers = [
-            "QmNnooDu7bfjPFoTZYxMNLWUQJyrVwtbZg5gBMjTezGAJN",
-            "QmQCU2EcMqAqQPR2i9bChDtGNJchTbq5TbXJJ16u19uLTa",
-            "QmbLHAnMoJPWSCR5Zhtx6BHJX9KiKNN6tpvbUcqanj75Nb",
-            "QmcZf59bWwK5XFi76CZX8cbJ4BhTzzA3gU1ZjYZcYW3dwt",
-        ];
-        let bootstrap_addrs: Vec<Multiaddr> = bootstrap_peers
-            .iter()
-            .filter_map(|peer| format!("/dnsaddr/bootstrap.libp2p.io/p2p/{peer}").parse().ok())
-            .collect();
-        chat_app.chat_dispatch(ToChat::AddBootstrapPeers(bootstrap_addrs));
-        if let Ok(quic) = "/ip4/0.0.0.0/udp/0/quic-v1".parse() {
-            chat_app.chat_dispatch(ToChat::ListenOn(quic));
-        }
-        if let Ok(tcp) = "/ip4/0.0.0.0/tcp/0".parse() {
-            chat_app.chat_dispatch(ToChat::ListenOn(tcp));
-        }
+        // Dispatch default bootstrap peers & listeners for the configured network backend.
+        chat_app.start_default_networking();
 
         let theme_path = project_config.theme_config_path();
         let theme_config = ThemeConfig::load_or_default(&theme_path);
@@ -1100,7 +1085,7 @@ impl StreuenApp {
         } else if let Ok(pairing_ticket) = PairingTicket::decode(input) {
             self.chat_app.pair_with_ticket(pairing_ticket);
             self.status_message = "Redeeming pairing ticket & syncing account...".to_string();
-        } else if let Ok(addr) = Multiaddr::from_str(input) {
+        } else if let Ok(addr) = NetworkAddr::from_str(input) {
             self.chat_app.chat_dispatch(ToChat::DialAddr(addr.clone()));
             self.status_message = format!("Dialing {addr}");
         } else if let Ok(peer_id) = PeerId::from_str(input) {
@@ -1148,11 +1133,8 @@ impl StreuenApp {
                 }
                 Err(e) => self.status_message = format!("Add contact failed: {e}"),
             }
-        } else if let Ok(addr) = Multiaddr::from_str(target_trimmed) {
-            let peer_id = addr.iter().find_map(|p| match p {
-                Protocol::P2p(pid) => Some(pid),
-                _ => None,
-            });
+        } else if let Ok(addr) = NetworkAddr::from_str(target_trimmed) {
+            let peer_id = addr.embedded_peer_id();
             let uid_str = peer_id
                 .map(|p| p.to_base58())
                 .unwrap_or_else(|| target_trimmed.to_string());

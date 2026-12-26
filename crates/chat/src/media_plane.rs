@@ -1,3 +1,11 @@
+//! Transport-agnostic real-time E2EE Audio & Video media plane.
+//!
+//! Runs two completely independent async lane loops (one for Audio, one for Video) plus an
+//! off-loop inbound JPEG video decoder thread. Operates strictly over [`BoxedMediaStream`]s and
+//! [`NetworkHandle::open_media_stream`] so any [`crate::network::NetworkBackend`] automatically
+//! inherits low-latency per-peer drop-oldest queues, `RwLock`-backed [`MediaKeyCache`],
+//! loop-free zero-decryption peer-relayed forwarding, and adaptive audio jitter buffering.
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::{Arc, Mutex, RwLock};
@@ -7,22 +15,33 @@ use std::task::{Poll, Waker};
 
 use futures::{AsyncReadExt, AsyncWriteExt, StreamExt, future, select};
 use futures_channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use libp2p::{PeerId, Stream};
 use streuen_storage::{
-    ContentHash, ConversationId, ConversationKeyRing, LocalStore, UserId, now_ms,
+    ContentHash, ConversationId, ConversationKeyRing, LocalStore, PeerId, UserId, now_ms,
 };
 
-use crate::app::ToApp;
+use crate::app::{ToApp, ToChat};
 use crate::call::{
     CallRegistry, DEFAULT_MEDIA_MAX_HOPS, EncryptedMediaKind, MAX_MEDIA_WIRE_FRAME_BYTES,
     MediaFrameWire, MediaLane, MediaRelayRouter, PacketOrderDecision, VideoFrame, media_packet_aad,
 };
-use crate::libp2p::behaviour::{InnerChatBehavior, ToChat};
-use crate::libp2p::media_stream::{MediaStreamLifecycle, MediaStreamOpener};
 use crate::media::{AudioMixer, decode_mulaw_f32, decode_video_frame_jpeg};
+use crate::network::{BoxedMediaStream, MediaStreamLifecycle, NetworkHandle};
+
+/// Maximum outbound audio frames buffered per peer before dropping the oldest frame (~80 ms at 20 ms/frame).
+pub const MAX_AUDIO_QUEUE_FRAMES: usize = 4;
+
+/// Maximum outbound video frames buffered per peer before dropping the oldest frame (keeps video fresh).
+pub const MAX_VIDEO_QUEUE_FRAMES: usize = 2;
 
 /// Maximum concurrent inbound media substreams accepted per peer per lane.
 const MAX_INBOUND_STREAMS_PER_PEER_LANE: usize = 8;
+
+fn max_outbound_queue_for_lane(lane: MediaLane) -> usize {
+    match lane {
+        MediaLane::Audio => MAX_AUDIO_QUEUE_FRAMES,
+        MediaLane::Video => MAX_VIDEO_QUEUE_FRAMES,
+    }
+}
 
 // ============================================================================
 // Decoupled RwLock Media Key & Authorized-Device Cache
@@ -404,9 +423,8 @@ enum LaneControl {
 
 /// Cloneable handle to the independent Audio and Video media event loops.
 ///
-/// Audio and video frames dispatched through this handle bypass `InnerChatBehavior` and
-/// `run_swarm_loop` completely, running on dedicated per-lane async loops and per-peer
-/// stream reader/writer tasks.
+/// Audio and video frames dispatched through this handle bypass the control-plane sync engine
+/// completely, running on dedicated per-lane async loops and per-peer stream reader/writer tasks.
 #[derive(Clone)]
 pub(crate) struct MediaPlaneHandle {
     audio_outbound_tx: UnboundedSender<OutboundMediaPacket>,
@@ -510,14 +528,14 @@ pub(crate) struct MediaPlaneDeps {
     pub calls: Arc<Mutex<CallRegistry>>,
     pub audio_mixer: Arc<Mutex<AudioMixer>>,
     pub app_tx: UnboundedSender<ToApp>,
-    pub swarm_control: InnerChatBehavior,
+    pub engine_tx: UnboundedSender<ToChat>,
 }
 
 /// Spawn the independent Audio event loop, independent Video event loop, and off-loop
 /// inbound video JPEG decoder worker.
 pub(crate) fn spawn_media_plane(
     deps: MediaPlaneDeps,
-    opener: MediaStreamOpener,
+    transport: Arc<dyn NetworkHandle>,
     audio_lifecycle_rx: UnboundedReceiver<MediaStreamLifecycle>,
     video_lifecycle_rx: UnboundedReceiver<MediaStreamLifecycle>,
 ) -> MediaPlaneHandle {
@@ -531,7 +549,7 @@ pub(crate) fn spawn_media_plane(
     spawn_media_task(run_media_lane_loop(
         MediaLane::Audio,
         deps.clone(),
-        opener.clone(),
+        transport.clone(),
         audio_outbound_rx,
         audio_lifecycle_rx,
         audio_control_tx.clone(),
@@ -542,7 +560,7 @@ pub(crate) fn spawn_media_plane(
     spawn_media_task(run_media_lane_loop(
         MediaLane::Video,
         deps,
-        opener,
+        transport,
         video_outbound_rx,
         video_lifecycle_rx,
         video_control_tx.clone(),
@@ -571,7 +589,7 @@ enum PeerOutboundState {
 
 struct LaneOutboundTable {
     lane: MediaLane,
-    opener: MediaStreamOpener,
+    transport: Arc<dyn NetworkHandle>,
     control_tx: UnboundedSender<LaneControl>,
     peers: HashMap<PeerId, PeerOutboundState>,
     next_writer_id: u64,
@@ -580,12 +598,12 @@ struct LaneOutboundTable {
 impl LaneOutboundTable {
     fn new(
         lane: MediaLane,
-        opener: MediaStreamOpener,
+        transport: Arc<dyn NetworkHandle>,
         control_tx: UnboundedSender<LaneControl>,
     ) -> Self {
         Self {
             lane,
-            opener,
+            transport,
             control_tx,
             peers: HashMap::new(),
             next_writer_id: 1,
@@ -593,7 +611,7 @@ impl LaneOutboundTable {
     }
 
     fn send_encoded_to_peers(&mut self, targets: &[PeerId], encoded: &[u8]) {
-        let cap = self.lane.max_outbound_queue();
+        let cap = max_outbound_queue_for_lane(self.lane);
         for &peer_id in targets {
             let needs_reopen = match self.peers.get_mut(&peer_id) {
                 Some(PeerOutboundState::Active { tx, .. }) => !tx.send(encoded.to_vec()),
@@ -612,13 +630,13 @@ impl LaneOutboundTable {
                 pending.push_back(encoded.to_vec());
                 self.peers
                     .insert(peer_id, PeerOutboundState::Opening { pending });
-                self.opener.request_outbound(peer_id, self.lane);
+                self.transport.open_media_stream(peer_id, self.lane);
             }
         }
     }
 
-    fn on_outbound_opened(&mut self, peer_id: PeerId, stream: Stream) {
-        let cap = self.lane.max_outbound_queue();
+    fn on_outbound_opened(&mut self, peer_id: PeerId, stream: BoxedMediaStream) {
+        let cap = max_outbound_queue_for_lane(self.lane);
         let (tx, rx) = drop_oldest_channel(cap);
 
         if let Some(PeerOutboundState::Opening { mut pending }) = self.peers.remove(&peer_id) {
@@ -629,14 +647,18 @@ impl LaneOutboundTable {
 
         let writer_id = self.next_writer_id;
         self.next_writer_id = self.next_writer_id.wrapping_add(1);
-        self.peers.insert(peer_id, PeerOutboundState::Active { tx, writer_id });
+        self.peers
+            .insert(peer_id, PeerOutboundState::Active { tx, writer_id });
 
         let done_tx = self.control_tx.clone();
         spawn_media_task(run_peer_writer(peer_id, writer_id, stream, rx, done_tx));
     }
 
     fn on_outbound_failed(&mut self, peer_id: PeerId) {
-        if matches!(self.peers.get(&peer_id), Some(PeerOutboundState::Opening { .. })) {
+        if matches!(
+            self.peers.get(&peer_id),
+            Some(PeerOutboundState::Opening { .. })
+        ) {
             self.peers.remove(&peer_id);
         }
     }
@@ -663,7 +685,7 @@ impl LaneOutboundTable {
 async fn run_peer_writer(
     peer_id: PeerId,
     writer_id: u64,
-    mut stream: Stream,
+    mut stream: BoxedMediaStream,
     mut rx: DropOldestReceiver,
     control_tx: UnboundedSender<LaneControl>,
 ) {
@@ -682,7 +704,7 @@ async fn run_peer_writer(
 async fn run_inbound_reader(
     peer_id: PeerId,
     expected_lane: MediaLane,
-    mut stream: Stream,
+    mut stream: BoxedMediaStream,
     inbound_tx: UnboundedSender<(PeerId, MediaFrameWire)>,
     control_tx: UnboundedSender<LaneControl>,
 ) {
@@ -700,8 +722,7 @@ async fn run_inbound_reader(
             break;
         }
         if let Ok(frame) = MediaFrameWire::decode_binary(&payload) {
-            if frame.lane() == expected_lane
-                && inbound_tx.unbounded_send((peer_id, frame)).is_err()
+            if frame.lane() == expected_lane && inbound_tx.unbounded_send((peer_id, frame)).is_err()
             {
                 break;
             }
@@ -714,14 +735,14 @@ async fn run_inbound_reader(
 async fn run_media_lane_loop(
     lane: MediaLane,
     deps: MediaPlaneDeps,
-    opener: MediaStreamOpener,
+    transport: Arc<dyn NetworkHandle>,
     mut outbound_rx: UnboundedReceiver<OutboundMediaPacket>,
     mut lifecycle_rx: UnboundedReceiver<MediaStreamLifecycle>,
     control_tx: UnboundedSender<LaneControl>,
     mut control_rx: UnboundedReceiver<LaneControl>,
     video_decoder: Option<InboundVideoDecoder>,
 ) {
-    let mut outbound_table = LaneOutboundTable::new(lane, opener, control_tx.clone());
+    let mut outbound_table = LaneOutboundTable::new(lane, transport, control_tx.clone());
     let mut media_router = MediaRelayRouter::new();
     let mut inbound_reader_counts: HashMap<PeerId, usize> = HashMap::new();
     let (inbound_frame_tx, mut inbound_frame_rx) = mpsc::unbounded::<(PeerId, MediaFrameWire)>();
@@ -1002,11 +1023,13 @@ fn handle_inbound_lane_frame(
             frame.conversation_id,
             frame.key_id.short()
         );
-        deps.swarm_control.send(ToChat::RequestMissingMediaKey {
-            peer: from_peer,
-            conversation_id: frame.conversation_id.clone(),
-            key_id: frame.key_id,
-        });
+        let _ = deps
+            .engine_tx
+            .unbounded_send(ToChat::RequestMissingMediaKey {
+                peer: from_peer,
+                conversation_id: frame.conversation_id.clone(),
+                key_id: frame.key_id,
+            });
         return;
     }
 

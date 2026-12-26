@@ -20,7 +20,10 @@ pub use crypto::{
 pub use dag::{ConversationId, ConversationLog, MessageBlock, MessagePayload};
 pub use error::StorageError;
 pub use hash::ContentHash;
-pub use identity::{AuthorizedDevice, IdentityAction, IdentityChain, IdentityEntry, UserId};
+pub use identity::{
+    AuthorizedDevice, IdentityAction, IdentityChain, IdentityEntry, PeerId, SigningKeypair,
+    SigningPublicKey, UserId,
+};
 pub use mailbox::{MailboxEnvelope, MailboxStore};
 pub use media::{
     ChannelInfo, ChannelKind, MediaSettings, SUPPORTED_SAMPLE_RATES, SUPPORTED_VIDEO_BITRATES_KBPS,
@@ -51,9 +54,9 @@ pub fn now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use libp2p::identity::Keypair;
-
     use super::*;
+
+    type Keypair = SigningKeypair;
 
     #[test]
     fn hybrid_kem_x25519_mlkem1024_and_mldsa65_roundtrip() {
@@ -484,7 +487,7 @@ mod tests {
         enum LegacyIdentityAction {
             Genesis {
                 root_public_key: Vec<u8>,
-                initial_device_peer_id: libp2p::PeerId,
+                initial_device_peer_id: PeerId,
                 initial_device_public_key: Vec<u8>,
                 device_name: String,
             },

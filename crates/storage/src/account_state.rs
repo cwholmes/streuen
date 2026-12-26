@@ -2,14 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
-use libp2p::PeerId;
-use libp2p::identity::Keypair;
 use serde::{Deserialize, Serialize};
 
 use crate::dag::ConversationId;
 use crate::error::StorageError;
 use crate::hash::ContentHash;
-use crate::identity::{IdentityChain, UserId};
+use crate::identity::{IdentityChain, PeerId, SigningKeypair, UserId};
 use crate::media::{ChannelInfo, ChannelKind};
 
 /// Contact record synchronized across a user's own devices.
@@ -83,7 +81,7 @@ pub struct AccountStateEntry {
 impl AccountStateEntry {
     pub fn new_signed(
         mut parents: Vec<ContentHash>,
-        device_keypair: &Keypair,
+        device_keypair: &SigningKeypair,
         lamport_clock: u64,
         timestamp_ms: u64,
         op: AccountStateOp,
@@ -100,9 +98,7 @@ impl AccountStateEntry {
         };
         let canonical = serde_json::to_vec(&body)?;
         let id = ContentHash::digest(&canonical);
-        let signature = device_keypair
-            .sign(&canonical)
-            .map_err(|e| StorageError::SigningFailed(e.to_string()))?;
+        let signature = device_keypair.sign(&canonical)?;
 
         Ok(Self {
             id,
@@ -226,7 +222,7 @@ impl AccountStateLog {
 
     pub fn append_local(
         &mut self,
-        device_keypair: &Keypair,
+        device_keypair: &SigningKeypair,
         timestamp_ms: u64,
         op: AccountStateOp,
     ) -> Result<AccountStateEntry, StorageError> {

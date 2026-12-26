@@ -668,7 +668,8 @@ mod tests {
         assert_eq!(state.active_tab(), ActiveTab::DirectMessages);
 
         // 2. Press 'a' to open Add DM Contact modal, type UserId + Tab + Nickname + Enter.
-        let friend_uid = UserId::from_root_keypair(&libp2p::identity::Keypair::generate_ed25519());
+        let friend_uid =
+            UserId::from_root_keypair(&streuen_storage::SigningKeypair::generate_ed25519());
         state.handle_key(&mut tx, key(KeyCode::Char('a'))).unwrap();
         assert!(state.is_capturing_text());
         for c in friend_uid.as_str().chars() {
@@ -800,7 +801,8 @@ mod tests {
         let mut chat_app =
             ChatApp::with_storage("Cody".into(), "CLI".into(), Box::new(MemoryStorage::new()))
                 .unwrap();
-        let friend_uid = UserId::from_root_keypair(&libp2p::identity::Keypair::generate_ed25519());
+        let friend_uid =
+            UserId::from_root_keypair(&streuen_storage::SigningKeypair::generate_ed25519());
         chat_app
             .add_manual_contact(friend_uid.clone(), "Alice".into(), vec![], None)
             .unwrap();

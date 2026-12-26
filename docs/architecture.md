@@ -10,8 +10,8 @@
 | Two-tier identity & device pairing | [Identity & Multi-Device](#identity--multi-device) · [Deep Dive](./identity-and-multi-device.md) | [`crates/storage/src/identity.rs`](../crates/storage/src/identity.rs) |
 | Message logs, Merkle DAG & CRDT state | [Storage & Data Model](#storage--data-model) · [Deep Dive](./data-model-and-storage.md) | [`crates/storage/src/dag.rs`](../crates/storage/src/dag.rs), [`store.rs`](../crates/storage/src/store.rs) |
 | Post-quantum E2EE & at-rest encryption | [Cryptography & Security](#cryptography--security) · [Deep Dive](./security-and-encryption.md) | [`crates/storage/src/crypto.rs`](../crates/storage/src/crypto.rs) |
-| libp2p transports, tickets & discovery | [Networking & Protocols](#networking--protocols) · [Deep Dive](./networking.md) | [`crates/chat/src/libp2p/mod.rs`](../crates/chat/src/libp2p/mod.rs), [`discovery.rs`](../crates/chat/src/discovery.rs) |
-| Persistent media streams, independent media loops & jitter buffer | [Voice & Video Calls](#real-time-voice--video-calls) · [Deep Dive](./voice-and-video-calls.md) | [`crates/chat/src/libp2p/media_plane.rs`](../crates/chat/src/libp2p/media_plane.rs), [`media_stream.rs`](../crates/chat/src/libp2p/media_stream.rs), [`call.rs`](../crates/chat/src/call.rs), [`media.rs`](../crates/chat/src/media.rs) |
+| Pluggable networking, libp2p backend, tickets & discovery | [Networking & Protocols](#networking--protocols) · [Deep Dive](./networking.md) | [`crates/chat/src/network/mod.rs`](../crates/chat/src/network/mod.rs), [`network/libp2p/mod.rs`](../crates/chat/src/network/libp2p/mod.rs), [`engine.rs`](../crates/chat/src/engine.rs), [`discovery.rs`](../crates/chat/src/discovery.rs) |
+| Persistent media streams, independent media loops & jitter buffer | [Voice & Video Calls](#real-time-voice--video-calls) · [Deep Dive](./voice-and-video-calls.md) | [`crates/chat/src/media_plane.rs`](../crates/chat/src/media_plane.rs), [`network/libp2p/media_stream.rs`](../crates/chat/src/network/libp2p/media_stream.rs), [`call.rs`](../crates/chat/src/call.rs), [`media.rs`](../crates/chat/src/media.rs) |
 | Native Desktop UI (GPUI + Light/Dark themes) | [Frontend Clients](#frontend-clients) | [`crates/chat-gui/src/`](../crates/chat-gui/src/) |
 | Terminal UI (Ratatui) & Web UI (Yew/WASM) | [Frontend Clients](#frontend-clients) | [`crates/chat-cli/src/`](../crates/chat-cli/src/), [`crates/chat-web/src/`](../crates/chat-web/src/) |
 | Future upgrades, rationale & trade-offs | [Future Improvements](./future-improvements.md) | [`docs/future-improvements.md`](./future-improvements.md) |
@@ -33,12 +33,13 @@ flowchart TB
     subgraph Core["Core Engine — crates/chat (streuen-chat)"]
         APP["ChatApp\nContacts, Channels, Calls, Media"]
         MEDIA["Native Media Engine\ncpal Audio + Jitter Buffer + AVFoundation Video\nstreuen-video-encoder / streuen-video-decoder"]
-        MPLANE["Independent Audio & Video Loops (media_plane.rs)\nPer-Peer Stream Writers/Readers + MediaKeyCache RwLock\nLoop-Free E2EE MediaRelayRouter"]
-        SWARM["libp2p Control Swarm (ChatBehaviour)\n/streuen/sync/0.1.0 (CBOR)\nStream Handoff: /media-audio/0.1.0 & /media-video/0.1.0"]
+        ENGINE["Transport-Agnostic Node Protocol Engine (engine.rs)\nSyncRequest/SyncResponse · Merkle DAG · Pairing · Call Signaling"]
+        MPLANE["Transport-Agnostic Audio & Video Loops (media_plane.rs)\nPer-Peer Stream Writers/Readers + MediaKeyCache RwLock\nLoop-Free E2EE MediaRelayRouter"]
+        NET["Pluggable NetworkBackend Trait (network/mod.rs)\nDefault Backend: Libp2pBackend (network/libp2p/)\n/streuen/sync/0.1.0 · /media-audio/0.1.0 · /media-video/0.1.0"]
     end
 
     subgraph Storage["Persistence — crates/storage (streuen-storage)"]
-        STORE["LocalStore + FileStorage / MemoryStorage\nIdentityChain · Merkle DAG · Account CRDT · PQ Keys"]
+        STORE["LocalStore + FileStorage / MemoryStorage (zero libp2p dependency)\nPeerId · SigningKeypair · IdentityChain · Merkle DAG · Account CRDT · PQ Keys"]
     end
 
     GUI --> APP
@@ -46,12 +47,13 @@ flowchart TB
     WEB --> APP
     APP <--> MEDIA
     APP <--> STORE
-    APP -- "ToChat control commands" --> SWARM
+    APP -- "ToChat commands" --> ENGINE
+    ENGINE <--> NET
     MEDIA <--> MPLANE
-    SWARM -- "Handed-off libp2p::Stream" --> MPLANE
-    SWARM -- "ToApp events" --> APP
+    NET -- "Handed-off BoxedMediaStream" --> MPLANE
+    ENGINE -- "ToApp events" --> APP
     MPLANE -- "AudioMixer / CallRegistry / ToApp" --> APP
-    SWARM <--> PEERS(("Remote Peers\n(libp2p Network)"))
+    NET <--> PEERS(("Remote Peers\n(P2P Network)"))
     MPLANE <--> PEERS
 ```
 
@@ -61,8 +63,8 @@ flowchart TB
 
 | Crate | Package | Role | Target |
 | :--- | :--- | :--- | :--- |
-| [`crates/storage`](../crates/storage/) | `streuen-storage` | Two-tier `IdentityChain`, hybrid PQ crypto (X25519 + ML-KEM-1024, Ed25519 + ML-DSA-65, AES-256-GCM, Argon2id), signed Merkle DAG logs, CRDT `AccountStateLog`, blind mailboxes, `FileStorage` / `MemoryStorage` | Native + WASM |
-| [`crates/chat`](../crates/chat/) | `streuen-chat` | `ChatApp` facade, libp2p swarm (`ChatBehaviour`), persistent binary media streams (`MediaStreamBehaviour`), peer-relayed call routing (`MediaRelayRouter`), Contact/Pairing tickets, native audio/video capture & adaptive jitter buffer | Native + WASM |
+| [`crates/storage`](../crates/storage/) | `streuen-storage` | Backend-agnostic `PeerId` & `SigningKeypair`, two-tier `IdentityChain`, hybrid PQ crypto (X25519 + ML-KEM-1024, Ed25519 + ML-DSA-65, AES-256-GCM, Argon2id), signed Merkle DAG logs, CRDT `AccountStateLog`, blind mailboxes, `FileStorage` / `MemoryStorage` (zero `libp2p` dependency) | Native + WASM |
+| [`crates/chat`](../crates/chat/) | `streuen-chat` | `ChatApp` facade, transport-agnostic sync engine (`engine.rs`) & E2EE media plane (`media_plane.rs`), pluggable `NetworkBackend` trait (`network/mod.rs`) with default `Libp2pBackend` (`network/libp2p/`, gated by default feature `libp2p-backend`), Contact/Pairing tickets, native audio/video capture & adaptive jitter buffer | Native + WASM |
 | [`crates/chat-gui`](../crates/chat-gui/) | `streuen-chat-gui` | Native GPU-accelerated desktop app built with GPUI, customizable Light/Dark + accent + surface themes, GPU video call & camera preview rendering | Native |
 | [`crates/chat-cli`](../crates/chat-cli/) | `streuen-chat-cli` | Terminal UI (TUI) built with Ratatui & Crossterm, including Unicode half-block webcam/call preview | Native |
 | [`crates/chat-web`](../crates/chat-web/) | `streuen-chat-web` | Browser client built with Yew for static/IPFS hosting | `wasm32` |
@@ -106,7 +108,9 @@ flowchart TB
 
 *Full specification: [`docs/networking.md`](./networking.md)*
 
-Streuen runs a single libp2p swarm per node combining:
+Streuen decouples its **application protocol & sync engine** (`crates/chat/src/engine.rs`) and **real-time E2EE media plane** (`crates/chat/src/media_plane.rs`) from the underlying transport stack through the pluggable [`NetworkBackend`](../crates/chat/src/network/mod.rs) trait (`NetworkHandle`, `TransportCommand`, `TransportEvent`, `NetworkAddr`, and `BoxedMediaStream`). Neither `streuen-storage` nor any frontend crate (`chat-gui`, `chat-cli`, `chat-web`, `call-ui`) depends on `libp2p`.
+
+The default (and currently only) production backend is [`Libp2pBackend`](../crates/chat/src/network/libp2p/mod.rs) (enabled via the default `libp2p-backend` Cargo feature on `streuen-chat`), running a single libp2p swarm per node combining:
 
 - **Control & Sync Protocol (`/streuen/sync/0.1.0`):** CBOR `request_response` for identity exchange, Merkle DAG head/block sync, PQ key delivery, device pairing, channel invites, blind mailboxes, and call signaling (`CallSignal`).
 - **Real-Time Media Protocols (`/streuen/media-audio/0.1.0` & `/streuen/media-video/0.1.0`):** Dedicated persistent binary streams with length-prefixed framing, separate voice/video lanes, and bounded drop-oldest queues.
@@ -128,21 +132,24 @@ Streuen runs a single libp2p swarm per node combining:
 
 ## Command & Event Flow
 
-UI frontends never lock or mutate the libp2p swarm directly. Control-plane actions flow through `InnerChatBehavior` to `run_swarm_loop`, while live call audio and video bypass `run_swarm_loop` entirely via `MediaPlaneHandle` and handed-off `libp2p::Stream` tasks:
+UI frontends never lock or mutate the transport backend directly. Control-plane actions flow through `ChatApp` to the transport-agnostic `engine.rs` loop (which translates them into `TransportCommand`s on the active `NetworkBackend`), while live call audio and video bypass both the sync engine and the transport control loop via `MediaPlaneHandle` and handed-off `BoxedMediaStream` tasks:
 
 ```mermaid
 sequenceDiagram
     participant UI as Frontend (GUI / CLI / Web)
     participant App as ChatApp / Capture
-    participant Swarm as Control Swarm Loop
-    participant Media as Audio & Video Loops
+    participant Engine as Sync Engine (engine.rs)
+    participant Net as NetworkBackend (Libp2pBackend)
+    participant Media as Audio & Video Loops (media_plane.rs)
 
     UI->>App: send_text_message / join_call
-    App->>Swarm: chat_dispatch(ToChat::...) via InnerChatBehavior
-    Swarm-->>Media: Hand off opened libp2p::Stream (once per peer/lane)
-    App->>Media: send_audio / send_video (bypasses Swarm & LocalStore)
+    App->>Engine: chat_dispatch(ToChat::...)
+    Engine->>Net: TransportCommand::SendRequest / DialPeerAddrs
+    Net-->>Media: Hand off opened BoxedMediaStream (once per peer/lane)
+    App->>Media: send_audio / send_video (bypasses Engine & LocalStore)
     Media->>Media: Encrypt (MediaKeyCache) / Relay / Decrypt / AudioMixer / VideoDecoder
-    Swarm-->>App: emit(ToApp::...) via unbounded channel
+    Net-->>Engine: TransportEvent::RequestReceived / ResponseReceived
+    Engine-->>App: emit(ToApp::...) via unbounded channel
     Media-->>App: emit(ToApp::CallMediaUpdated / AudioFrameReceived)
     UI->>App: drain_events() & active_call_light() (60 Hz in chat-gui)
 ```

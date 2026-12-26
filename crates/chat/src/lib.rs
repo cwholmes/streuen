@@ -1,8 +1,11 @@
 pub mod app;
 pub mod call;
 pub mod discovery;
-mod libp2p;
+mod engine;
 pub mod media;
+pub mod media_plane;
+pub mod network;
+pub mod protocol;
 
 pub use app::ChatApp;
 pub use call::{
@@ -14,14 +17,24 @@ pub use discovery::{ContactTicket, PairingTicket};
 pub use media::{
     AUDIO_FRAME_DURATION_MS, DeviceInventory, JitterBufferStats, MediaDeviceInfo, MediaDeviceKind,
 };
+pub use network::{
+    BoxedMediaStream, MediaByteStream, MediaStreamLifecycle, MediaStreamSinks, NetworkAddr,
+    NetworkBackend, NetworkConfig, NetworkError, NetworkHandle, RequestId, StartedNetwork,
+    TransportCommand, TransportEvent,
+};
+#[cfg(feature = "libp2p-backend")]
+pub use network::default_network_backend;
+pub use protocol::{SyncRequest, SyncResponse};
 pub use streuen_storage as storage;
 
 #[cfg(test)]
 mod tests {
-    use ::libp2p::Multiaddr;
-    use streuen_storage::{ConversationId, MemoryStorage};
+    use streuen_storage::{ConversationId, PeerId, SigningKeypair};
+    #[cfg(feature = "libp2p-backend")]
+    use streuen_storage::MemoryStorage;
 
     use super::*;
+    #[cfg(feature = "libp2p-backend")]
     use crate::app::{ToApp, ToChat};
     use crate::discovery::{
         derive_contact_shared_secret, derive_rendezvous_namespace, epoch_day,
@@ -29,10 +42,10 @@ mod tests {
 
     #[test]
     fn contact_and_pairing_ticket_roundtrip() {
-        let root = ::libp2p::identity::Keypair::generate_ed25519();
-        let dev = ::libp2p::identity::Keypair::generate_ed25519();
+        let root = SigningKeypair::generate_ed25519();
+        let dev = SigningKeypair::generate_ed25519();
         let uid = streuen_storage::UserId::from_root_keypair(&root);
-        let addr: Multiaddr = "/ip4/127.0.0.1/tcp/4001".parse().unwrap();
+        let addr: NetworkAddr = "/ip4/127.0.0.1/tcp/4001".parse().unwrap();
 
         let ct = ContactTicket::new(
             uid.clone(),
@@ -56,9 +69,9 @@ mod tests {
     #[test]
     fn private_rotating_rendezvous_namespace_matches_and_rotates() {
         let alice =
-            streuen_storage::UserId::from_root_keypair(&::libp2p::identity::Keypair::generate_ed25519());
+            streuen_storage::UserId::from_root_keypair(&SigningKeypair::generate_ed25519());
         let bob =
-            streuen_storage::UserId::from_root_keypair(&::libp2p::identity::Keypair::generate_ed25519());
+            streuen_storage::UserId::from_root_keypair(&SigningKeypair::generate_ed25519());
         let invite = [9u8; 16];
 
         let secret_ab = derive_contact_shared_secret(&invite, &alice, &bob);
@@ -75,12 +88,12 @@ mod tests {
         assert_ne!(ns_day1_a, ns_day2);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "libp2p-backend", not(target_arch = "wasm32")))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn end_to_end_multi_device_pairing_and_p2p_merkle_dag_sync() {
         use std::time::Duration;
 
-        async fn wait_for_listen_addr(app: &mut ChatApp) -> Multiaddr {
+        async fn wait_for_listen_addr(app: &mut ChatApp) -> NetworkAddr {
             for _ in 0..100 {
                 for ev in app.drain_events() {
                     if let ToApp::ListeningOn(addr) = ev {
@@ -218,12 +231,12 @@ mod tests {
         assert!(!raw_json.contains("Hello Bob on desktop and phone!"));
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "libp2p-backend", not(target_arch = "wasm32")))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn end_to_end_channel_creation_and_dm_invite_over_libp2p() {
         use std::time::Duration;
 
-        async fn wait_for_listen_addr(app: &mut ChatApp) -> Multiaddr {
+        async fn wait_for_listen_addr(app: &mut ChatApp) -> NetworkAddr {
             for _ in 0..100 {
                 for ev in app.drain_events() {
                     if let ToApp::ListeningOn(addr) = ev {
@@ -327,12 +340,12 @@ mod tests {
         assert!(!raw_json.contains("Thanks for the invite!"));
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "libp2p-backend", not(target_arch = "wasm32")))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn display_name_update_and_multi_device_channel_pq_key_sync() {
         use std::time::Duration;
 
-        async fn wait_for_listen_addr(app: &mut ChatApp) -> Multiaddr {
+        async fn wait_for_listen_addr(app: &mut ChatApp) -> NetworkAddr {
             for _ in 0..100 {
                 for ev in app.drain_events() {
                     if let ToApp::ListeningOn(addr) = ev {
@@ -536,9 +549,7 @@ mod tests {
         assert_eq!(loud.mulaw_bytes.len(), sine.len());
 
         // 3. Multi-peer AudioMixer mixes audio and respects deafen.
-        let peer_a = ::libp2p::identity::Keypair::generate_ed25519()
-            .public()
-            .to_peer_id();
+        let peer_a = PeerId::random();
         let mut mixer = AudioMixer::new(16_000);
         mixer.push_peer_audio(peer_a, &decoded, 16_000);
         let mut out = vec![0.0f32; 320];
@@ -570,13 +581,13 @@ mod tests {
         assert!(decoded_frame.is_valid());
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "libp2p-backend", not(target_arch = "wasm32")))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn end_to_end_voice_video_channel_invite_join_e2ee_media_and_drop() {
         use std::time::Duration;
         use streuen_storage::ChannelKind;
 
-        async fn wait_for_listen_addr(app: &mut ChatApp) -> Multiaddr {
+        async fn wait_for_listen_addr(app: &mut ChatApp) -> NetworkAddr {
             for _ in 0..100 {
                 for ev in app.drain_events() {
                     if let ToApp::ListeningOn(addr) = ev {
@@ -761,9 +772,7 @@ mod tests {
 
     #[test]
     fn media_frame_wire_binary_codec_roundtrip() {
-        let origin = ::libp2p::identity::Keypair::generate_ed25519()
-            .public()
-            .to_peer_id();
+        let origin = SigningKeypair::generate_ed25519().public().to_peer_id();
         let kinds = [
             EncryptedMediaKind::AudioMulaw {
                 sample_rate_hz: 16_000,
@@ -806,15 +815,9 @@ mod tests {
         use std::collections::HashSet;
 
         let conv = ConversationId::from("chan:video:mesh".to_string());
-        let peer_a = ::libp2p::identity::Keypair::generate_ed25519()
-            .public()
-            .to_peer_id();
-        let peer_b = ::libp2p::identity::Keypair::generate_ed25519()
-            .public()
-            .to_peer_id();
-        let peer_c = ::libp2p::identity::Keypair::generate_ed25519()
-            .public()
-            .to_peer_id();
+        let peer_a = SigningKeypair::generate_ed25519().public().to_peer_id();
+        let peer_b = SigningKeypair::generate_ed25519().public().to_peer_id();
+        let peer_c = SigningKeypair::generate_ed25519().public().to_peer_id();
 
         let mut router = MediaRelayRouter::new();
         // Fresh packets accepted; duplicates dropped.
@@ -845,11 +848,11 @@ mod tests {
             PacketOrderDecision::Duplicate
         );
 
-        let uid_a = streuen_storage::UserId::from_root_keypair(&::libp2p::identity::Keypair::generate_ed25519());
-        let uid_b = streuen_storage::UserId::from_root_keypair(&::libp2p::identity::Keypair::generate_ed25519());
-        let uid_c = streuen_storage::UserId::from_root_keypair(&::libp2p::identity::Keypair::generate_ed25519());
+        let uid_a = streuen_storage::UserId::from_root_keypair(&SigningKeypair::generate_ed25519());
+        let uid_b = streuen_storage::UserId::from_root_keypair(&SigningKeypair::generate_ed25519());
+        let uid_c = streuen_storage::UserId::from_root_keypair(&SigningKeypair::generate_ed25519());
 
-        let mk = |uid: streuen_storage::UserId, pid: ::libp2p::PeerId, direct: Vec<::libp2p::PeerId>| CallParticipant {
+        let mk = |uid: streuen_storage::UserId, pid: PeerId, direct: Vec<PeerId>| CallParticipant {
             user_id: uid,
             device_peer_id: pid,
             display_name: "p".into(),
@@ -915,9 +918,7 @@ mod tests {
     fn adaptive_audio_jitter_buffer_reorders_and_conceals_loss() {
         use crate::media::AudioMixer;
 
-        let peer = ::libp2p::identity::Keypair::generate_ed25519()
-            .public()
-            .to_peer_id();
+        let peer = SigningKeypair::generate_ed25519().public().to_peer_id();
         let rate = 16_000u32;
         let frame_len = (rate as usize * AUDIO_FRAME_DURATION_MS) / 1000; // 320 samples (20 ms)
 
@@ -965,13 +966,13 @@ mod tests {
         assert!((out5[0] - 0.35f32.tanh()).abs() < 0.01);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "libp2p-backend", not(target_arch = "wasm32")))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn end_to_end_three_peer_relayed_encrypted_call_over_persistent_streams() {
         use std::time::Duration;
         use streuen_storage::ChannelKind;
 
-        async fn wait_for_listen_addr(app: &mut ChatApp) -> Multiaddr {
+        async fn wait_for_listen_addr(app: &mut ChatApp) -> NetworkAddr {
             for _ in 0..100 {
                 for ev in app.drain_events() {
                     if let ToApp::ListeningOn(addr) = ev {
@@ -1149,8 +1150,8 @@ mod tests {
 
     #[test]
     fn media_key_cache_isolates_crypto_and_identity_from_local_store() {
-        use crate::libp2p::media_plane::MediaKeyCache;
-        use streuen_storage::{ChannelKind, LocalStore};
+        use crate::media_plane::MediaKeyCache;
+        use streuen_storage::{ChannelKind, LocalStore, MemoryStorage};
 
         let mut alice = LocalStore::load_or_init(
             "Alice".into(),
@@ -1217,15 +1218,14 @@ mod tests {
         use futures_channel::mpsc;
         use streuen_storage::{ChannelKind, UserId};
 
+        use crate::app::ToApp;
         use crate::call::{CallRegistry, LocalCallSession};
-        use crate::libp2p::media_plane::{InboundVideoDecoder, PendingVideoDecode};
+        use crate::media_plane::{InboundVideoDecoder, PendingVideoDecode};
 
         let conv_id = ConversationId::channel_with_kind("decode-test", ChannelKind::Video);
         let sender_uid =
-            UserId::from_root_keypair(&::libp2p::identity::Keypair::generate_ed25519());
-        let sender_peer = ::libp2p::identity::Keypair::generate_ed25519()
-            .public()
-            .to_peer_id();
+            UserId::from_root_keypair(&SigningKeypair::generate_ed25519());
+        let sender_peer = SigningKeypair::generate_ed25519().public().to_peer_id();
 
         let calls = Arc::new(Mutex::new(CallRegistry::new()));
         {
@@ -1289,13 +1289,13 @@ mod tests {
         assert_eq!((decoded.width, decoded.height), (160, 120));
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "libp2p-backend", not(target_arch = "wasm32")))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn independent_media_loops_deliver_frames_while_local_store_is_locked() {
         use std::time::Duration;
         use streuen_storage::ChannelKind;
 
-        async fn wait_for_listen_addr(app: &mut ChatApp) -> Multiaddr {
+        async fn wait_for_listen_addr(app: &mut ChatApp) -> NetworkAddr {
             for _ in 0..100 {
                 for ev in app.drain_events() {
                     if let ToApp::ListeningOn(addr) = ev {
@@ -1456,12 +1456,12 @@ mod tests {
         bob.drop_call().unwrap();
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "libp2p-backend", not(target_arch = "wasm32")))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn duplicate_dials_to_same_peer_are_deduplicated_without_errors() {
         use std::time::Duration;
 
-        async fn wait_for_listen_addr(app: &mut ChatApp) -> Multiaddr {
+        async fn wait_for_listen_addr(app: &mut ChatApp) -> NetworkAddr {
             for _ in 0..100 {
                 for ev in app.drain_events() {
                     if let ToApp::ListeningOn(addr) = ev {
@@ -1489,8 +1489,7 @@ mod tests {
         let bob_addr = wait_for_listen_addr(&mut bob).await;
 
         let bob_peer = bob.device_peer_id();
-        let mut bob_full_addr = bob_addr.clone();
-        bob_full_addr.push(::libp2p::multiaddr::Protocol::P2p(bob_peer));
+        let bob_full_addr = bob_addr.with_peer_id(bob_peer);
 
         // Establish initial connection via ContactTicket.
         let bob_ticket = bob.create_contact_ticket().unwrap();
@@ -1548,6 +1547,7 @@ mod tests {
         assert_eq!(alice.connected_peer_count(), 1);
     }
 
+    #[cfg(feature = "libp2p-backend")]
     #[test]
     fn strip_p2p_preserves_relay_circuit_prefix() {
         let relay = ::libp2p::identity::Keypair::generate_ed25519()
@@ -1557,21 +1557,505 @@ mod tests {
             .public()
             .to_peer_id();
 
-        let direct: Multiaddr = format!("/ip4/127.0.0.1/tcp/4001/p2p/{target}")
+        let direct: ::libp2p::Multiaddr = format!("/ip4/127.0.0.1/tcp/4001/p2p/{target}")
             .parse()
             .unwrap();
         assert_eq!(
-            crate::libp2p::strip_p2p_for_test(&direct).to_string(),
+            crate::network::libp2p::strip_p2p_for_test(&direct).to_string(),
             "/ip4/127.0.0.1/tcp/4001"
         );
 
-        let relayed: Multiaddr =
+        let relayed: ::libp2p::Multiaddr =
             format!("/ip4/1.2.3.4/tcp/4001/p2p/{relay}/p2p-circuit/p2p/{target}")
                 .parse()
                 .unwrap();
         assert_eq!(
-            crate::libp2p::strip_p2p_for_test(&relayed).to_string(),
+            crate::network::libp2p::strip_p2p_for_test(&relayed).to_string(),
             format!("/ip4/1.2.3.4/tcp/4001/p2p/{relay}/p2p-circuit")
         );
+    }
+
+    #[cfg(feature = "libp2p-backend")]
+    #[test]
+    fn storage_identity_is_byte_compatible_with_libp2p() {
+        use std::str::FromStr;
+
+        // 1. Storage SigningKeypair -> libp2p Keypair roundtrip & exact PeerId match.
+        let storage_kp = SigningKeypair::generate_ed25519();
+        let storage_proto = storage_kp.to_protobuf_encoding().unwrap();
+        let lp_kp = ::libp2p::identity::Keypair::from_protobuf_encoding(&storage_proto).unwrap();
+
+        assert_eq!(
+            storage_kp.public().encode_protobuf(),
+            lp_kp.public().encode_protobuf()
+        );
+        assert_eq!(
+            storage_kp.public().to_peer_id().to_bytes(),
+            lp_kp.public().to_peer_id().to_bytes()
+        );
+        assert_eq!(
+            storage_kp.public().to_peer_id().to_base58(),
+            lp_kp.public().to_peer_id().to_base58()
+        );
+
+        // 2. libp2p Keypair -> storage SigningKeypair roundtrip & cross-signature verification.
+        let lp_kp2 = ::libp2p::identity::Keypair::generate_ed25519();
+        let lp_proto = lp_kp2.to_protobuf_encoding().unwrap();
+        let storage_kp2 = SigningKeypair::from_protobuf_encoding(&lp_proto).unwrap();
+        assert_eq!(
+            storage_kp2.public().to_peer_id().to_base58(),
+            lp_kp2.public().to_peer_id().to_base58()
+        );
+
+        let msg = b"cross-backend ed25519 compatibility check";
+        let storage_sig = storage_kp2.sign(msg).unwrap();
+        assert!(lp_kp2.public().verify(msg, &storage_sig));
+        let lp_sig = lp_kp2.sign(msg).unwrap();
+        assert!(storage_kp2.public().verify(msg, &lp_sig));
+
+        // 3. JSON serialization of PeerId matches libp2p::PeerId identically.
+        let sp = storage_kp.public().to_peer_id();
+        let lp = lp_kp.public().to_peer_id();
+        assert_eq!(
+            serde_json::to_string(&sp).unwrap(),
+            serde_json::to_string(&lp).unwrap()
+        );
+        assert_eq!(PeerId::from_str(&lp.to_base58()).unwrap(), sp);
+    }
+
+    #[test]
+    fn network_addr_parsing_and_peer_id_extraction() {
+        use std::str::FromStr;
+
+        let relay = SigningKeypair::generate_ed25519().public().to_peer_id();
+        let target = SigningKeypair::generate_ed25519().public().to_peer_id();
+
+        let direct = NetworkAddr::from_str(&format!("/ip4/127.0.0.1/tcp/4001/p2p/{target}")).unwrap();
+        assert_eq!(direct.embedded_peer_id(), Some(target));
+        assert_eq!(
+            direct.without_trailing_peer_id().as_str(),
+            "/ip4/127.0.0.1/tcp/4001"
+        );
+
+        let relayed = NetworkAddr::from_str(&format!(
+            "/ip4/1.2.3.4/tcp/4001/p2p/{relay}/p2p-circuit/p2p/{target}"
+        ))
+        .unwrap();
+        assert_eq!(relayed.embedded_peer_id(), Some(target));
+        assert_eq!(
+            relayed.without_trailing_peer_id().as_str(),
+            format!("/ip4/1.2.3.4/tcp/4001/p2p/{relay}/p2p-circuit")
+        );
+
+        let uri = NetworkAddr::from_str(&format!("quic://127.0.0.1:4001?peer={target}")).unwrap();
+        assert_eq!(uri.embedded_peer_id(), Some(target));
+
+        // Bare PeerIds, whitespace, and Streuen tickets must not parse as NetworkAddr.
+        assert!(NetworkAddr::from_str(&target.to_base58()).is_err());
+        assert!(NetworkAddr::from_str("streuen://contact/abc").is_err());
+        assert!(NetworkAddr::from_str("streuen://pair/abc").is_err());
+        assert!(NetworkAddr::from_str("not an addr").is_err());
+    }
+
+    /// Test-only in-memory `NetworkBackend` verifying that the entire Streuen stack
+    /// (storage, hybrid PQ E2EE messaging, channels, and independent audio/video media streams)
+    /// operates cleanly without `libp2p`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn custom_non_libp2p_network_backend_runs_full_e2ee_chat_and_media_call() {
+        use std::collections::{HashMap, VecDeque};
+        use std::pin::Pin;
+        use std::sync::{Arc, Mutex};
+        use std::task::{Context, Poll, Waker};
+        use std::time::Duration;
+
+        use futures::{AsyncRead, AsyncWrite};
+        use futures_channel::mpsc::{self, UnboundedSender};
+        use streuen_storage::{ChannelKind, MemoryStorage};
+
+        use crate::app::{ToApp, ToChat};
+
+        // Simple in-memory bidirectional async byte pipe implementing AsyncRead + AsyncWrite.
+        struct PipeHalf {
+            buf: VecDeque<u8>,
+            closed: bool,
+            read_waker: Option<Waker>,
+        }
+        struct InMemoryStream {
+            rx: Arc<Mutex<PipeHalf>>,
+            tx: Arc<Mutex<PipeHalf>>,
+        }
+        fn memory_duplex() -> (InMemoryStream, InMemoryStream) {
+            let a = Arc::new(Mutex::new(PipeHalf {
+                buf: VecDeque::new(),
+                closed: false,
+                read_waker: None,
+            }));
+            let b = Arc::new(Mutex::new(PipeHalf {
+                buf: VecDeque::new(),
+                closed: false,
+                read_waker: None,
+            }));
+            (
+                InMemoryStream {
+                    rx: a.clone(),
+                    tx: b.clone(),
+                },
+                InMemoryStream { rx: b, tx: a },
+            )
+        }
+        impl AsyncRead for InMemoryStream {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut [u8],
+            ) -> Poll<std::io::Result<usize>> {
+                let mut rx = self.rx.lock().unwrap();
+                if !rx.buf.is_empty() {
+                    let mut n = 0;
+                    while n < buf.len() {
+                        if let Some(byte) = rx.buf.pop_front() {
+                            buf[n] = byte;
+                            n += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    return Poll::Ready(Ok(n));
+                }
+                if rx.closed {
+                    return Poll::Ready(Ok(0));
+                }
+                rx.read_waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+        impl AsyncWrite for InMemoryStream {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                let mut tx = self.tx.lock().unwrap();
+                if tx.closed {
+                    return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+                }
+                tx.buf.extend(buf);
+                if let Some(w) = tx.read_waker.take() {
+                    w.wake();
+                }
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                let mut tx = self.tx.lock().unwrap();
+                tx.closed = true;
+                if let Some(w) = tx.read_waker.take() {
+                    w.wake();
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl Drop for InMemoryStream {
+            fn drop(&mut self) {
+                let mut tx = self.tx.lock().unwrap();
+                tx.closed = true;
+                if let Some(w) = tx.read_waker.take() {
+                    w.wake();
+                }
+            }
+        }
+
+        struct PeerNodeEntry {
+            event_tx: UnboundedSender<TransportEvent>,
+            audio_tx: UnboundedSender<MediaStreamLifecycle>,
+            video_tx: UnboundedSender<MediaStreamLifecycle>,
+        }
+        #[derive(Default)]
+        struct InMemoryHub {
+            nodes: HashMap<PeerId, PeerNodeEntry>,
+            addrs: HashMap<NetworkAddr, PeerId>,
+            next_req_id: u64,
+            pending_reqs: HashMap<RequestId, PeerId>,
+        }
+
+        struct InMemoryBackend {
+            hub: Arc<Mutex<InMemoryHub>>,
+        }
+        struct InMemoryHandle {
+            local_peer: PeerId,
+            hub: Arc<Mutex<InMemoryHub>>,
+        }
+
+        impl NetworkHandle for InMemoryHandle {
+            fn send(&self, command: TransportCommand) {
+                let mut hub = self.hub.lock().unwrap();
+                match command {
+                    TransportCommand::ListenOn(addr) => {
+                        hub.addrs.insert(addr.clone(), self.local_peer);
+                        if let Some(node) = hub.nodes.get(&self.local_peer) {
+                            let _ = node
+                                .event_tx
+                                .unbounded_send(TransportEvent::ListeningOn(addr));
+                        }
+                    }
+                    TransportCommand::DialPeerAddrs { peer_id, .. }
+                    | TransportCommand::ConnectPeer(peer_id) => {
+                        if hub.nodes.contains_key(&peer_id) {
+                            if let Some(me) = hub.nodes.get(&self.local_peer) {
+                                let _ = me
+                                    .event_tx
+                                    .unbounded_send(TransportEvent::PeerConnected(peer_id));
+                            }
+                            if let Some(them) = hub.nodes.get(&peer_id) {
+                                let _ = them
+                                    .event_tx
+                                    .unbounded_send(TransportEvent::PeerConnected(self.local_peer));
+                            }
+                        }
+                    }
+                    TransportCommand::SendRequest { peer_id, request } => {
+                        hub.next_req_id += 1;
+                        let req_id = RequestId(hub.next_req_id);
+                        hub.pending_reqs.insert(req_id, self.local_peer);
+                        if let Some(target) = hub.nodes.get(&peer_id) {
+                            let _ = target.event_tx.unbounded_send(
+                                TransportEvent::RequestReceived {
+                                    peer_id: self.local_peer,
+                                    request_id: req_id,
+                                    request,
+                                },
+                            );
+                        }
+                    }
+                    TransportCommand::SendResponse {
+                        request_id,
+                        response,
+                    } => {
+                        if let Some(requester) = hub.pending_reqs.remove(&request_id)
+                            && let Some(target) = hub.nodes.get(&requester)
+                        {
+                            let _ = target.event_tx.unbounded_send(
+                                TransportEvent::ResponseReceived {
+                                    peer_id: self.local_peer,
+                                    response,
+                                },
+                            );
+                        }
+                    }
+                    TransportCommand::OpenMediaStream { peer_id, lane } => {
+                        let (local_stream, remote_stream) = memory_duplex();
+                        if let Some(remote) = hub.nodes.get(&peer_id) {
+                            let tx = match lane {
+                                MediaLane::Audio => &remote.audio_tx,
+                                MediaLane::Video => &remote.video_tx,
+                            };
+                            let _ = tx.unbounded_send(MediaStreamLifecycle::InboundOpened {
+                                peer_id: self.local_peer,
+                                stream: Box::new(remote_stream),
+                            });
+                        }
+                        if let Some(local) = hub.nodes.get(&self.local_peer) {
+                            let tx = match lane {
+                                MediaLane::Audio => &local.audio_tx,
+                                MediaLane::Video => &local.video_tx,
+                            };
+                            let _ = tx.unbounded_send(MediaStreamLifecycle::OutboundOpened {
+                                peer_id,
+                                stream: Box::new(local_stream),
+                            });
+                        }
+                    }
+                    TransportCommand::Shutdown => {
+                        hub.nodes.remove(&self.local_peer);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        impl NetworkBackend for InMemoryBackend {
+            fn name(&self) -> &'static str {
+                "in-memory-test"
+            }
+
+            fn start(
+                self: Box<Self>,
+                config: NetworkConfig,
+                media_sinks: MediaStreamSinks,
+            ) -> Result<StartedNetwork, NetworkError> {
+                let local_peer = config.local_keypair.public().to_peer_id();
+                let (event_tx, event_rx) = mpsc::unbounded();
+                self.hub.lock().unwrap().nodes.insert(
+                    local_peer,
+                    PeerNodeEntry {
+                        event_tx,
+                        audio_tx: media_sinks.audio_tx,
+                        video_tx: media_sinks.video_tx,
+                    },
+                );
+                Ok(StartedNetwork {
+                    handle: Arc::new(InMemoryHandle {
+                        local_peer,
+                        hub: self.hub,
+                    }),
+                    events: event_rx,
+                })
+            }
+        }
+
+        let hub = Arc::new(Mutex::new(InMemoryHub::default()));
+        let mut alice = ChatApp::with_storage_and_backend(
+            "Alice".into(),
+            "Laptop".into(),
+            Box::new(MemoryStorage::new()),
+            Box::new(InMemoryBackend { hub: hub.clone() }),
+        )
+        .unwrap();
+        let mut bob = ChatApp::with_storage_and_backend(
+            "Bob".into(),
+            "Desktop".into(),
+            Box::new(MemoryStorage::new()),
+            Box::new(InMemoryBackend { hub: hub.clone() }),
+        )
+        .unwrap();
+
+        assert_eq!(alice.backend_name(), "in-memory-test");
+        alice.chat_dispatch(ToChat::ListenOn("mem://alice".parse().unwrap()));
+        bob.chat_dispatch(ToChat::ListenOn("mem://bob".parse().unwrap()));
+
+        for _ in 0..40 {
+            let _ = alice.drain_events();
+            let _ = bob.drain_events();
+            if !alice.listen_addrs().is_empty() && !bob.listen_addrs().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(alice.listen_addrs()[0].as_str(), "mem://alice");
+
+        // 1. Exchange identities via ContactTicket over the custom backend.
+        let bob_ticket = bob.create_contact_ticket().unwrap();
+        alice.add_contact_ticket(bob_ticket).unwrap();
+        let alice_uid = alice.user_id();
+        let bob_uid = bob.user_id();
+
+        let mut synced = false;
+        for _ in 0..80 {
+            let _ = alice.drain_events();
+            let _ = bob.drain_events();
+            if alice.known_identity(&bob_uid).is_some() && bob.known_identity(&alice_uid).is_some()
+            {
+                synced = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(synced, "custom backend must complete hybrid PQ identity sync");
+
+        // 2. Send an E2EE DM message over the custom backend.
+        let dm_id = ConversationId::direct(&alice_uid, &bob_uid);
+        alice
+            .send_text_message(
+                dm_id.clone(),
+                "Hello over pluggable backend!".into(),
+                Some(bob_uid.clone()),
+            )
+            .unwrap();
+        let mut bob_got_dm = false;
+        for _ in 0..80 {
+            let _ = alice.drain_events();
+            let _ = bob.drain_events();
+            if bob
+                .messages_for(&dm_id)
+                .iter()
+                .any(|m| m.text_body() == Some("Hello over pluggable backend!"))
+            {
+                bob_got_dm = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(bob_got_dm, "Bob must decrypt DM over custom backend");
+
+        // 3. Create a Video channel, invite Bob, join call, and stream E2EE audio + video over BoxedMediaStream!
+        let (video_id, _) = alice
+            .create_channel_with_kind("custom-call".into(), ChannelKind::Video)
+            .unwrap();
+        alice
+            .invite_user_to_channel(video_id.clone(), "custom-call".into(), bob_uid.clone())
+            .unwrap();
+        let mut bob_invited = false;
+        for _ in 0..80 {
+            let _ = alice.drain_events();
+            let _ = bob.drain_events();
+            if bob
+                .channels_with_info()
+                .iter()
+                .any(|c| c.conversation_id == video_id)
+            {
+                bob_invited = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(bob_invited);
+
+        alice.join_call(video_id.clone()).unwrap();
+        bob.join_call(video_id.clone()).unwrap();
+        let mut both_joined = false;
+        for _ in 0..80 {
+            let _ = alice.drain_events();
+            let _ = bob.drain_events();
+            if alice.call_participants_for(&video_id).len() == 2
+                && bob.call_participants_for(&video_id).len() == 2
+            {
+                both_joined = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(both_joined);
+
+        let test_audio = crate::media::encode_mulaw_f32(&vec![0.25f32; 160]);
+        let test_frame = crate::media::generate_test_pattern_frame(16, 12, 1, 50, false);
+        alice.push_external_audio_frame(test_audio.clone(), 16_000, true, 75);
+        alice.push_external_video_frame(test_frame);
+
+        let mut got_audio = false;
+        let mut got_video = false;
+        for _ in 0..80 {
+            let _ = alice.drain_events();
+            for ev in bob.drain_events() {
+                if let ToApp::AudioFrameReceived {
+                    conversation_id,
+                    sender_user_id,
+                    mulaw_bytes,
+                    ..
+                } = ev
+                    && conversation_id == video_id
+                    && sender_user_id == alice_uid
+                    && mulaw_bytes == test_audio
+                {
+                    got_audio = true;
+                }
+            }
+            if let Some(snap) = bob.active_call()
+                && snap.remote_video_frames.contains_key(&alice_uid)
+            {
+                got_video = true;
+            }
+            if got_audio && got_video {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(got_audio, "Bob must decrypt E2EE audio over custom BoxedMediaStream");
+        assert!(got_video, "Bob must decrypt E2EE video over custom BoxedMediaStream");
+
+        alice.drop_call().unwrap();
+        bob.drop_call().unwrap();
     }
 }

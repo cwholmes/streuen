@@ -3,9 +3,7 @@ pub enum ChatAppError {
     #[error(transparent)]
     IoError(#[from] std::io::Error),
     #[error(transparent)]
-    NoiseError(#[from] libp2p::noise::Error),
-    #[error(transparent)]
-    BehaviorError(#[from] libp2p::BehaviourBuilderError),
+    NetworkError(#[from] crate::network::NetworkError),
     #[error(transparent)]
     SenderError(#[from] futures_channel::mpsc::SendError),
     #[error(transparent)]
@@ -16,6 +14,6 @@ pub enum ChatAppError {
     TicketError(String),
     #[error("call error: {0}")]
     CallError(String),
-    #[error("missing swarm sender.")]
+    #[error("missing engine sender.")]
     MissingSender,
 }

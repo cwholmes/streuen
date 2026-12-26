@@ -7,9 +7,12 @@ mod window;
 
 use std::collections::BTreeMap;
 
-use streuen_chat::{ActiveCallSnapshot, ContactTicket, DeviceInventory, PairingTicket, app};
+use streuen_chat::{
+    ActiveCallSnapshot, ContactTicket, DeviceInventory, NetworkAddr, PairingTicket, app,
+};
 use streuen_storage::{
-    ChannelInfo, ChannelKind, ContactRecord, ConversationId, MediaSettings, MessageBlock, UserId,
+    ChannelInfo, ChannelKind, ContactRecord, ConversationId, MediaSettings, MessageBlock, PeerId,
+    UserId,
 };
 use yew::prelude::*;
 
@@ -27,8 +30,8 @@ pub enum SelectedTarget {
 
 pub enum ChatMsg {
     SelectTarget(SelectedTarget),
-    Bootstrap(libp2p::Multiaddr),
-    Connect(libp2p::PeerId),
+    Bootstrap(NetworkAddr),
+    Connect(PeerId),
     ToggleSettings,
     Receive(app::ToApp),
 }
@@ -36,7 +39,7 @@ pub enum ChatMsg {
 #[derive(Properties, PartialEq)]
 pub struct ChatProps {
     pub user_id: UserId,
-    pub peer_id: libp2p::PeerId,
+    pub peer_id: PeerId,
     pub linked_device_count: usize,
     pub contact_ticket: String,
     pub pairing_ticket: Option<String>,

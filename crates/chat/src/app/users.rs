@@ -1,5 +1,4 @@
-use libp2p::PeerId;
-use streuen_storage::UserId;
+use streuen_storage::{PeerId, UserId};
 
 /// Lightweight view of a Streuen user combining their Root `UserId` with a current device `PeerId`.
 #[derive(Clone, Debug, PartialEq, Eq)]

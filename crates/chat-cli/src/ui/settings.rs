@@ -1,5 +1,4 @@
 use crossterm::event::{KeyCode, KeyEvent};
-use libp2p::{Multiaddr, PeerId};
 use ratatui::{
     buffer::Buffer,
     layout::{Constraint, Direction, Flex, Layout, Rect},
@@ -7,8 +6,8 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Widget, Wrap},
 };
-use streuen_chat::{DeviceInventory, VideoFrame};
-use streuen_storage::{MediaSettings, UserId};
+use streuen_chat::{DeviceInventory, NetworkAddr, VideoFrame};
+use streuen_storage::{MediaSettings, PeerId, UserId};
 
 use crate::event::{AppEvent, EventSender};
 use crate::ui::channels::format_vu_bar;
@@ -43,7 +42,7 @@ pub struct Settings {
     local_peer_id: PeerId,
     linked_device_count: usize,
     connected_peers: usize,
-    listen_addrs: Vec<Multiaddr>,
+    listen_addrs: Vec<NetworkAddr>,
     selected_action: usize,
     selected_media_row: usize,
     media_settings: MediaSettings,
@@ -66,7 +65,7 @@ impl Settings {
         local_peer_id: PeerId,
         linked_device_count: usize,
         connected_peers: usize,
-        listen_addrs: Vec<Multiaddr>,
+        listen_addrs: Vec<NetworkAddr>,
         media_settings: MediaSettings,
         device_inventory: DeviceInventory,
     ) -> Self {
@@ -104,7 +103,7 @@ impl Settings {
         user_id: UserId,
         linked_device_count: usize,
         connected_peers: usize,
-        listen_addrs: Vec<Multiaddr>,
+        listen_addrs: Vec<NetworkAddr>,
         media_settings: MediaSettings,
         mic_test: (bool, u8, bool, String),
         camera_test: (bool, Option<VideoFrame>, String),

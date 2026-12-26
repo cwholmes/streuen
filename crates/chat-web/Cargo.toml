@@ -12,7 +12,6 @@ yew-ui = [
     "dep:futures-channel",
     "dep:futures-timer",
     "dep:js-sys",
-    "dep:libp2p",
     "dep:streuen-chat",
     "dep:streuen-storage",
     "dep:tracing",
@@ -45,30 +44,6 @@ tracing-wasm = { workspace = true }
 wasm-bindgen = { workspace = true, optional = true }
 wasm-bindgen-futures = { workspace = true, optional = true }
 yew = { workspace = true, features = ["csr"], optional = true }
-
-[target.'cfg(target_arch = "wasm32")'.dependencies.libp2p]
-workspace = true
-optional = true
-features = [
-    "ed25519",
-    "ecdsa",
-    "secp256k1",
-    "identify",
-    "ping",
-    "macros",
-    "kad",
-    "webrtc-websys",
-    "websocket-websys",
-    "request-response",
-    "cbor",
-    "dcutr",
-    "gossipsub",
-    "relay",
-    "rendezvous",
-    "noise",
-    "yamux",
-    "tls",
-]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies.web-sys]
 workspace = true

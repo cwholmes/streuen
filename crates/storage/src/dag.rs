@@ -1,14 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use libp2p::PeerId;
-use libp2p::identity::Keypair;
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::{ConversationKey, ConversationKeyRing, PqSigningKeypair};
 use crate::error::StorageError;
 use crate::hash::ContentHash;
-use crate::identity::{IdentityChain, UserId};
+use crate::identity::{IdentityChain, PeerId, SigningKeypair, UserId};
 use crate::media::ChannelKind;
 
 /// Unique identifier for a direct message thread or multi-user channel.
@@ -177,7 +175,7 @@ impl MessageBlock {
         conversation_id: ConversationId,
         parents: Vec<ContentHash>,
         author_user_id: UserId,
-        device_keypair: &Keypair,
+        device_keypair: &SigningKeypair,
         lamport_clock: u64,
         timestamp_ms: u64,
         payload: MessagePayload,
@@ -200,7 +198,7 @@ impl MessageBlock {
         conversation_id: ConversationId,
         mut parents: Vec<ContentHash>,
         author_user_id: UserId,
-        device_keypair: &Keypair,
+        device_keypair: &SigningKeypair,
         pq_signing_keypair: Option<&PqSigningKeypair>,
         lamport_clock: u64,
         timestamp_ms: u64,
@@ -220,9 +218,7 @@ impl MessageBlock {
         };
         let canonical = serde_json::to_vec(&body)?;
         let id = ContentHash::digest(&canonical);
-        let signature = device_keypair
-            .sign(&canonical)
-            .map_err(|e| StorageError::SigningFailed(e.to_string()))?;
+        let signature = device_keypair.sign(&canonical)?;
         let pq_signature = match pq_signing_keypair {
             Some(pq) => Some(pq.sign(&canonical)?),
             None => None,
@@ -249,7 +245,7 @@ impl MessageBlock {
         conversation_id: ConversationId,
         mut parents: Vec<ContentHash>,
         author_user_id: UserId,
-        device_keypair: &Keypair,
+        device_keypair: &SigningKeypair,
         pq_signing_keypair: Option<&PqSigningKeypair>,
         conv_key: &ConversationKey,
         lamport_clock: u64,
@@ -432,7 +428,7 @@ impl ConversationLog {
     pub fn append_local(
         &mut self,
         author_user_id: UserId,
-        device_keypair: &Keypair,
+        device_keypair: &SigningKeypair,
         timestamp_ms: u64,
         payload: MessagePayload,
     ) -> Result<MessageBlock, StorageError> {
@@ -443,7 +439,7 @@ impl ConversationLog {
     pub fn append_local_hybrid(
         &mut self,
         author_user_id: UserId,
-        device_keypair: &Keypair,
+        device_keypair: &SigningKeypair,
         pq_signing_keypair: Option<&PqSigningKeypair>,
         timestamp_ms: u64,
         payload: MessagePayload,
@@ -468,7 +464,7 @@ impl ConversationLog {
     pub fn append_local_encrypted(
         &mut self,
         author_user_id: UserId,
-        device_keypair: &Keypair,
+        device_keypair: &SigningKeypair,
         pq_signing_keypair: Option<&PqSigningKeypair>,
         conv_key: &ConversationKey,
         timestamp_ms: u64,

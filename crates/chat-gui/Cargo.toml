@@ -23,32 +23,6 @@ tokio = { workspace = true, features = ["full"] }
 tracing-error = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies.libp2p]
-workspace = true
-features = [
-    "ed25519",
-    "ecdsa",
-    "secp256k1",
-    "rsa",
-    "identify",
-    "ping",
-    "macros",
-    "kad",
-    "request-response",
-    "cbor",
-    "dcutr",
-    "gossipsub",
-    "relay",
-    "rendezvous",
-    "noise",
-    "yamux",
-    "tls",
-    "tokio",
-    "tcp",
-    "quic",
-    "dns",
-]
-
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 futures-timer = { workspace = true }
 getrandom = { workspace = true, features = ["wasm_js"] }
@@ -57,29 +31,6 @@ js-sys = { workspace = true }
 tracing-wasm = { workspace = true }
 wasm-bindgen = { workspace = true }
 wasm-bindgen-futures = { workspace = true }
-
-[target.'cfg(target_arch = "wasm32")'.dependencies.libp2p]
-workspace = true
-features = [
-    "ed25519",
-    "ecdsa",
-    "secp256k1",
-    "identify",
-    "ping",
-    "macros",
-    "kad",
-    "webrtc-websys",
-    "websocket-websys",
-    "request-response",
-    "cbor",
-    "dcutr",
-    "gossipsub",
-    "relay",
-    "rendezvous",
-    "noise",
-    "yamux",
-    "tls",
-]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies.web-sys]
 workspace = true

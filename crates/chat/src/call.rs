@@ -1,9 +1,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use libp2p::PeerId;
 use serde::{Deserialize, Serialize};
-use streuen_storage::{ChannelKind, ContentHash, ConversationId, LocalStore, UserId, now_ms};
+use streuen_storage::{ChannelKind, ContentHash, ConversationId, LocalStore, PeerId, UserId, now_ms};
 
 /// Default maximum relay hops for peer-forwarded call media packets (`0` = direct only).
 pub const DEFAULT_MEDIA_MAX_HOPS: u8 = 2;

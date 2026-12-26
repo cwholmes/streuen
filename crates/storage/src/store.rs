@@ -3,8 +3,6 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use libp2p::PeerId;
-use libp2p::identity::Keypair;
 use serde::{Deserialize, Serialize};
 
 use crate::account_state::{
@@ -19,7 +17,7 @@ use crate::crypto::{
 use crate::dag::{ConversationId, ConversationLog, MessageBlock, MessagePayload};
 use crate::error::StorageError;
 use crate::hash::ContentHash;
-use crate::identity::{IdentityChain, UserId};
+use crate::identity::{IdentityChain, PeerId, SigningKeypair, SigningPublicKey, UserId};
 use crate::media::{ChannelInfo, ChannelKind, MediaSettings};
 use crate::now_ms;
 
@@ -171,8 +169,8 @@ impl StorageBackend for FileStorage {
 pub struct LocalStore {
     backend: Box<dyn StorageBackend>,
     state: LocalNodeState,
-    device_keypair: Keypair,
-    root_keypair: Option<Keypair>,
+    device_keypair: SigningKeypair,
+    root_keypair: Option<SigningKeypair>,
     device_pq_signing_keypair: PqSigningKeypair,
     device_hybrid_kem_keypair: HybridKemKeypair,
 }
@@ -187,13 +185,10 @@ impl LocalStore {
         backend: Box<dyn StorageBackend>,
     ) -> Result<Self, StorageError> {
         if let Some(mut state) = backend.load()? {
-            let device_keypair = Keypair::from_protobuf_encoding(&state.device_keypair_protobuf)
-                .map_err(|e| StorageError::InvalidKeypair(e.to_string()))?;
+            let device_keypair =
+                SigningKeypair::from_protobuf_encoding(&state.device_keypair_protobuf)?;
             let root_keypair = match &state.root_keypair_protobuf {
-                Some(bytes) => Some(
-                    Keypair::from_protobuf_encoding(bytes)
-                        .map_err(|e| StorageError::InvalidKeypair(e.to_string()))?,
-                ),
+                Some(bytes) => Some(SigningKeypair::from_protobuf_encoding(bytes)?),
                 None => None,
             };
 
@@ -290,9 +285,9 @@ impl LocalStore {
             });
         }
 
-        let root_keypair = Keypair::generate_ed25519();
+        let root_keypair = SigningKeypair::generate_ed25519();
         let root_pq_signing_keypair = PqSigningKeypair::generate()?;
-        let device_keypair = Keypair::generate_ed25519();
+        let device_keypair = SigningKeypair::generate_ed25519();
         let device_pq_signing_keypair = PqSigningKeypair::generate()?;
         let device_hybrid_kem_keypair = HybridKemKeypair::generate()?;
 
@@ -323,15 +318,9 @@ impl LocalStore {
         let state = LocalNodeState {
             display_name,
             device_name,
-            root_keypair_protobuf: Some(
-                root_keypair
-                    .to_protobuf_encoding()
-                    .map_err(|e| StorageError::InvalidKeypair(e.to_string()))?,
-            ),
+            root_keypair_protobuf: Some(root_keypair.to_protobuf_encoding()?),
             root_pq_signing_keypair: Some(root_pq_signing_keypair),
-            device_keypair_protobuf: device_keypair
-                .to_protobuf_encoding()
-                .map_err(|e| StorageError::InvalidKeypair(e.to_string()))?,
+            device_keypair_protobuf: device_keypair.to_protobuf_encoding()?,
             device_pq_signing_keypair: Some(device_pq_signing_keypair.clone()),
             device_hybrid_kem_keypair: Some(device_hybrid_kem_keypair.clone()),
             identity_chain,
@@ -366,11 +355,11 @@ impl LocalStore {
         self.device_keypair.public().to_peer_id()
     }
 
-    pub fn device_keypair(&self) -> &Keypair {
+    pub fn device_keypair(&self) -> &SigningKeypair {
         &self.device_keypair
     }
 
-    pub fn root_keypair(&self) -> Option<&Keypair> {
+    pub fn root_keypair(&self) -> Option<&SigningKeypair> {
         self.root_keypair.as_ref()
     }
 
@@ -500,8 +489,7 @@ impl LocalStore {
         device_kem_key: Option<HybridKemPublicKey>,
         device_name: String,
     ) -> Result<IdentityChain, StorageError> {
-        let pubkey = libp2p::identity::PublicKey::try_decode_protobuf(device_public_key_protobuf)
-            .map_err(|e| StorageError::InvalidPublicKey(e.to_string()))?;
+        let pubkey = SigningPublicKey::try_decode_protobuf(device_public_key_protobuf)?;
         let (signer, pq_signer) = match (&self.root_keypair, &self.state.root_pq_signing_keypair) {
             (Some(rk), Some(rpq)) if self.state.identity_chain.root_pq_signing_public_key.is_some() => {
                 (rk, Some(rpq))

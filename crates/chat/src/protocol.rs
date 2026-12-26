@@ -1,16 +1,15 @@
-use libp2p::PeerId;
 use serde::{Deserialize, Serialize};
 use streuen_storage::{
     AccountStateEntry, AccountStateLog, ChannelKind, ContentHash, ConversationId, ConversationLog,
-    HybridKemPublicKey, IdentityChain, MailboxEnvelope, MessageBlock, PqSigningPublicKey, UserId,
-    WrappedConversationKey,
+    HybridKemPublicKey, IdentityChain, MailboxEnvelope, MessageBlock, PeerId, PqSigningPublicKey,
+    UserId, WrappedConversationKey,
 };
 
 use crate::call::{CallParticipantWire, CallSignalAction, EncryptedMediaKind};
 
-/// Wire-level CBOR request protocol (`/streuen/sync/0.1.0`) supporting hybrid post-quantum
-/// identity exchange, E2EE Merkle DAG replication, multi-device pairing/self-sync,
-/// channel invitations, and blind mailboxes.
+/// Transport-agnostic wire-level control & sync request protocol (`/streuen/sync/0.1.0`)
+/// supporting hybrid post-quantum identity exchange, E2EE Merkle DAG replication,
+/// multi-device pairing/self-sync, channel invitations, call signaling, and blind mailboxes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SyncRequest {
     /// Exchange hybrid-signed `IdentityChain`s (containing Ed25519, ML-DSA-65, and X25519+ML-KEM-1024 keys),
@@ -119,7 +118,7 @@ pub enum SyncRequest {
     },
 }
 
-/// Wire-level CBOR response corresponding to `SyncRequest`.
+/// Transport-agnostic wire-level response corresponding to [`SyncRequest`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SyncResponse {
     IdentityAck {

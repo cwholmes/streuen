@@ -1,5 +1,4 @@
 use crossterm::event::{KeyCode, KeyEvent};
-use libp2p::PeerId;
 use ratatui::{
     buffer::Buffer,
     layout::{Alignment, Constraint, Direction, Layout, Rect},
@@ -7,7 +6,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Paragraph, Widget, Wrap},
 };
-use streuen_storage::UserId;
+use streuen_storage::{PeerId, UserId};
 
 use crate::event::{AppEvent, EventSender};
 
