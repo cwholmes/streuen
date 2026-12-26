@@ -1,4 +1,5 @@
 use std::str::FromStr;
+use std::sync::Arc;
 
 use crate::{
     config::ProjectConfig,
@@ -8,8 +9,13 @@ use crate::{
 
 use libp2p::multiaddr::Protocol;
 use ratatui::DefaultTerminal;
+use streuen_call_ui::{
+    BoxedStandaloneBackend, CallCommand, CallCommandSink, CallDataSource, CallWindowConfig,
+    CallWindowController, CallWindowTheme, FnCommandSink, PopOutOutcome,
+    StandaloneCallWindowBackend, UnsupportedCallWindowBackend,
+};
 use streuen_chat::{ContactTicket, PairingTicket, app::ToChat};
-use streuen_storage::{FileStorage, UserId};
+use streuen_storage::{FileStorage, StorageBackend, UserId};
 
 /// Application.
 pub struct App {
@@ -21,17 +27,35 @@ pub struct App {
     pub chat_app: streuen_chat::ChatApp,
     /// UI component state.
     pub ui_state: ui::State,
+    /// Popped-out call window controller backed by `streuen-call-ui`.
+    pub call_window: CallWindowController<BoxedStandaloneBackend>,
 }
 
 impl App {
-    /// Constructs a new instance of [`App`] backed by persistent `FileStorage`.
+    /// Constructs a new instance of [`App`] backed by persistent `FileStorage` without a GUI window host.
     pub fn new(project_config: &ProjectConfig) -> color_eyre::Result<Self> {
+        Self::with_call_window_backend(
+            project_config,
+            UnsupportedCallWindowBackend::new("no call window host attached"),
+        )
+    }
+
+    /// Constructs a new instance of [`App`] backed by persistent `FileStorage` and a call window backend.
+    pub fn with_call_window_backend(
+        project_config: &ProjectConfig,
+        call_window_backend: impl StandaloneCallWindowBackend + 'static,
+    ) -> color_eyre::Result<Self> {
         let storage = FileStorage::new(project_config.data_dir());
-        let mut chat_app = streuen_chat::ChatApp::with_storage(
-            "Me".to_string(),
-            "CLI".to_string(),
-            Box::new(storage),
-        )?;
+        Self::with_storage_and_call_window_backend(Box::new(storage), call_window_backend)
+    }
+
+    /// Constructs a new instance of [`App`] with custom storage and call window backend (useful for tests).
+    pub fn with_storage_and_call_window_backend(
+        storage: Box<dyn StorageBackend>,
+        call_window_backend: impl StandaloneCallWindowBackend + 'static,
+    ) -> color_eyre::Result<Self> {
+        let mut chat_app =
+            streuen_chat::ChatApp::with_storage("Me".to_string(), "CLI".to_string(), storage)?;
 
         // Seed a default #general channel on a brand-new account so the Channels tab is immediately usable.
         if chat_app.channels().is_empty() && chat_app.contacts().is_empty() {
@@ -44,6 +68,9 @@ impl App {
             events: EventHandler::new(),
             chat_app,
             ui_state,
+            call_window: CallWindowController::new(BoxedStandaloneBackend::new(
+                call_window_backend,
+            )),
         })
     }
 
@@ -56,13 +83,12 @@ impl App {
             "QmcZf59bWwK5XFi76CZX8cbJ4BhTzzA3gU1ZjYZcYW3dwt",
         ];
 
-        for bootstrap_peer in bootstrap_peers {
-            let bootstrap_addr = format!("/dnsaddr/bootstrap.libp2p.io/p2p/{bootstrap_peer}")
-                .parse()
-                .unwrap();
-            self.chat_app
-                .chat_dispatch(ToChat::AddBoostrapPeer(bootstrap_addr));
-        }
+        let bootstrap_addrs: Vec<libp2p::Multiaddr> = bootstrap_peers
+            .iter()
+            .filter_map(|peer| format!("/dnsaddr/bootstrap.libp2p.io/p2p/{peer}").parse().ok())
+            .collect();
+        self.chat_app
+            .chat_dispatch(ToChat::AddBootstrapPeers(bootstrap_addrs));
 
         // Listen on all interfaces and whatever port the OS assigns.
         self.chat_app
@@ -81,7 +107,10 @@ impl App {
             match event {
                 Event::Tick => {
                     let swarm_events = self.chat_app.drain_events();
-                    let live_media_active = self.chat_app.active_call().is_some()
+                    let has_active_call = self.chat_app.active_call_light().is_some();
+                    self.call_window.sync_has_active_call(has_active_call);
+                    self.ui_state.set_call_window_open(self.call_window.is_open());
+                    let live_media_active = has_active_call
                         || self.chat_app.mic_test_status().0
                         || self.chat_app.camera_test_status().0;
                     if !swarm_events.is_empty() || live_media_active {
@@ -333,6 +362,8 @@ impl App {
             },
             AppEvent::DropCall => match self.chat_app.drop_call() {
                 Ok(_) => {
+                    self.call_window.dock();
+                    self.ui_state.set_call_window_open(false);
                     self.ui_state.sync_from_app(&self.chat_app, &[]);
                     self.ui_state.set_status("Dropped from call".to_string());
                 }
@@ -366,7 +397,7 @@ impl App {
                 Ok(enabled) => {
                     self.ui_state.sync_from_app(&self.chat_app, &[]);
                     self.ui_state.set_status(if enabled {
-                        "Camera enabled".to_string()
+                        "Camera enabled (pop out call with [o] to view video)".to_string()
                     } else {
                         "Camera disabled".to_string()
                     });
@@ -375,6 +406,69 @@ impl App {
                     .ui_state
                     .set_status(format!("Video toggle failed: {e}")),
             },
+            AppEvent::PopOutCall => {
+                let Some((snap, _, _)) = self.chat_app.active_call_light() else {
+                    self.ui_state
+                        .set_status("Join a voice or video call first to pop it out".to_string());
+                    return;
+                };
+                let config = CallWindowConfig::for_call(
+                    &snap,
+                    CallWindowTheme::dark_default(),
+                    "Return to Terminal",
+                );
+                let data_source: Arc<dyn CallDataSource> =
+                    Arc::new(self.chat_app.call_read_handle());
+                let sender = self.events.sender();
+                let commands: Arc<dyn CallCommandSink> = Arc::new(FnCommandSink::new(move |cmd| {
+                    let mut tx = sender.clone();
+                    let ev = match cmd {
+                        CallCommand::ToggleMute => AppEvent::ToggleMute,
+                        CallCommand::ToggleDeafen => AppEvent::ToggleDeafen,
+                        CallCommand::ToggleVideo => AppEvent::ToggleVideo,
+                        CallCommand::DropCall => AppEvent::DropCall,
+                        CallCommand::WindowClosed => AppEvent::CallWindowClosed,
+                    };
+                    let _ = tx.send(ev);
+                }));
+                match self
+                    .call_window
+                    .pop_out((), config, data_source, commands)
+                {
+                    Ok(PopOutOutcome::Opened) => {
+                        self.ui_state.set_call_window_open(true);
+                        self.ui_state
+                            .set_status("Popped out call into native window".to_string());
+                    }
+                    Ok(PopOutOutcome::FocusedExisting) => {
+                        self.ui_state.set_call_window_open(true);
+                        self.ui_state
+                            .set_status("Focused popped-out call window".to_string());
+                    }
+                    Err(e) => self
+                        .ui_state
+                        .set_status(format!("Failed to pop out call: {e}")),
+                }
+            }
+            AppEvent::DockCallWindow => {
+                if self.call_window.dock() {
+                    self.ui_state.set_call_window_open(false);
+                    self.ui_state.set_status(
+                        "Closed call window — call continues in terminal".to_string(),
+                    );
+                }
+            }
+            AppEvent::CallWindowClosed => {
+                let has_call = self.chat_app.active_call_light().is_some();
+                self.call_window.sync_has_active_call(has_call);
+                self.ui_state.set_call_window_open(self.call_window.is_open());
+                if has_call {
+                    self.ui_state.set_status(
+                        "Call window closed — call continues in terminal ([o] to pop out again)"
+                            .to_string(),
+                    );
+                }
+            }
             AppEvent::UpdateMediaSettings(settings) => {
                 match self.chat_app.update_media_settings(settings) {
                     Ok(_) => {
@@ -480,6 +574,73 @@ impl App {
 
     /// Set running to false to quit the application.
     pub fn quit(&mut self) {
+        self.call_window.dock();
         self.running = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use streuen_call_ui::{CallCommand, MockCallWindowBackend};
+    use streuen_storage::{ChannelKind, MemoryStorage};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn cli_pop_out_opens_window_serves_video_and_routes_commands() {
+        let (backend, mock_state) = MockCallWindowBackend::new();
+        let mut app = App::with_storage_and_call_window_backend(
+            Box::new(MemoryStorage::new()),
+            backend,
+        )
+        .unwrap();
+
+        // Pop out without an active call does not open a window.
+        app.handle_app_event(AppEvent::PopOutCall);
+        assert!(!app.call_window.is_open());
+        assert_eq!(mock_state.open_count.load(Ordering::SeqCst), 0);
+
+        // Create & join a video channel, push a video frame, then pop out!
+        let (video_id, _) = app
+            .chat_app
+            .create_channel_with_kind("standup".into(), ChannelKind::Video)
+            .unwrap();
+        app.handle_app_event(AppEvent::JoinCall(video_id));
+        let frame = streuen_chat::media::generate_test_pattern_frame(32, 24, 1, 50, false);
+        app.chat_app.push_external_video_frame(frame.clone());
+
+        app.handle_app_event(AppEvent::PopOutCall);
+        assert!(app.call_window.is_open());
+        assert_eq!(mock_state.open_count.load(Ordering::SeqCst), 1);
+
+        // Video frame is visible through the popped-out call window's CallDataSource.
+        let ds = mock_state.last_data_source.lock().unwrap().clone().unwrap();
+        assert_eq!(ds.local_video_frame(), Some(frame));
+
+        // Pressing PopOutCall again focuses the existing window rather than spawning a second one.
+        app.handle_app_event(AppEvent::PopOutCall);
+        assert_eq!(mock_state.open_count.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_state.focus_count.load(Ordering::SeqCst), 1);
+
+        // Commands emitted by the call window arrive on the CLI event loop.
+        mock_state.emit_command(CallCommand::ToggleMute);
+        match app.events.next().await.unwrap() {
+            Event::App(AppEvent::ToggleMute) => {}
+            other => panic!("expected AppEvent::ToggleMute, got {other:?}"),
+        }
+
+        // Docking closes the window while keeping the call active.
+        app.handle_app_event(AppEvent::DockCallWindow);
+        assert!(!app.call_window.is_open());
+        assert!(app.chat_app.active_call_light().is_some());
+
+        // Re-pop out, then DropCall closes the popped-out window automatically.
+        app.handle_app_event(AppEvent::PopOutCall);
+        assert!(app.call_window.is_open());
+        app.handle_app_event(AppEvent::DropCall);
+        assert!(!app.call_window.is_open());
+        assert!(app.chat_app.active_call_light().is_none());
     }
 }

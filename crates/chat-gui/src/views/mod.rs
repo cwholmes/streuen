@@ -13,9 +13,9 @@ use streuen_chat::ActiveCallSnapshot;
 use streuen_storage::{MessageBlock, MessagePayload};
 
 use crate::app::{
-    APP_KEY_CONTEXT, ActiveTab, CloseModal, DropActiveCall, QuitApp, StreuenApp, TabChannels,
-    TabDirectMessages, TabHelp, TabHome, TabSettings, ToggleCallDeafen, ToggleCallMute,
-    ToggleCallVideo, ToggleThemeMode,
+    APP_KEY_CONTEXT, ActiveTab, CloseModal, DockActiveCallWindow, DropActiveCall, PopOutActiveCall,
+    QuitApp, StreuenApp, TabChannels, TabDirectMessages, TabHelp, TabHome, TabSettings,
+    ToggleCallDeafen, ToggleCallMute, ToggleCallVideo, ToggleThemeMode,
 };
 use crate::theme::{ThemeMode, ThemePalette};
 
@@ -43,6 +43,34 @@ impl Render for StreuenApp {
             .modal
             .clone()
             .map(|modal| self.render_modal(&modal, palette, cx));
+
+        #[cfg(target_arch = "wasm32")]
+        let popped_out_call_overlay = self.call_window.backend().active_view().map(|view| {
+            div()
+                .id("wasm-popout-call-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(palette.modal_backdrop)
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(28.0))
+                .child(
+                    div()
+                        .w(px(940.0))
+                        .h(px(640.0))
+                        .max_w_full()
+                        .max_h_full()
+                        .rounded(px(14.0))
+                        .border_1()
+                        .border_color(palette.border_strong)
+                        .overflow_hidden()
+                        .shadow_lg()
+                        .child(view),
+                )
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        let popped_out_call_overlay: Option<Div> = None;
 
         div()
             .id("streuen-root")
@@ -84,6 +112,16 @@ impl Render for StreuenApp {
                     .unwrap_or(false)
                 {
                     this.toggle_video(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &PopOutActiveCall, window, cx| {
+                if this.active_call.is_some() {
+                    this.pop_out_call(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &DockActiveCallWindow, _, cx| {
+                if this.is_call_popped_out() {
+                    this.dock_call_window(cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &DropActiveCall, _, cx| {
@@ -131,6 +169,8 @@ impl Render for StreuenApp {
             )
             // Centered modal overlay if open
             .children(modal_overlay)
+            // Floating popped-out call window overlay (used on single-canvas wasm32 GPUI)
+            .children(popped_out_call_overlay)
     }
 }
 
@@ -522,6 +562,38 @@ impl StreuenApp {
                             gpui::transparent_black(),
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_video(cx)))
+                    }))
+                    .child(
+                        pill_button(
+                            "global-call-popout",
+                            if self.is_call_popped_out() {
+                                "↗ Window"
+                            } else {
+                                "↗ Pop Out"
+                            },
+                            if self.is_call_popped_out() {
+                                palette.accent
+                            } else {
+                                palette.surface_bg
+                            },
+                            if self.is_call_popped_out() {
+                                palette.accent_fg
+                            } else {
+                                palette.text_primary
+                            },
+                            palette.border,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| this.pop_out_call(window, cx))),
+                    )
+                    .children(self.is_call_popped_out().then(|| {
+                        pill_button(
+                            "global-call-dock",
+                            "↙ Dock",
+                            palette.surface_bg,
+                            palette.text_primary,
+                            palette.border,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.dock_call_window(cx)))
                     }))
                     .child(
                         danger_button("global-call-drop", "✕ Drop", palette)

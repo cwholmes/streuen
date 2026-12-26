@@ -560,7 +560,12 @@ impl StreuenApp {
             return div();
         };
 
-        let video_feeds = self.collect_call_video_feeds(call);
+        let popped_out = self.is_call_popped_out();
+        let video_feeds = if popped_out {
+            Vec::new()
+        } else {
+            self.collect_call_video_feeds(call)
+        };
 
         let mut roster_el = div().flex().flex_col().gap(px(6.0));
         for p in &call.participants {
@@ -629,6 +634,47 @@ impl StreuenApp {
                     ),
             );
         }
+
+        let popped_out_notice = popped_out.then(|| {
+            div()
+                .px(px(12.0))
+                .py(px(10.0))
+                .rounded(px(8.0))
+                .bg(palette.accent_soft)
+                .border_1()
+                .border_color(palette.accent)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text_primary)
+                        .child("↗ Call is open in a popped-out window."),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            pill_button(
+                                "stage-popout-focus",
+                                "Focus Window",
+                                palette.accent,
+                                palette.accent_fg,
+                                gpui::transparent_black(),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| this.pop_out_call(window, cx))),
+                        )
+                        .child(
+                            secondary_button("stage-popout-dock", "Dock Here", palette)
+                                .on_click(cx.listener(|this, _, _, cx| this.dock_call_window(cx))),
+                        ),
+                )
+        });
 
         let video_grid_el = (!video_feeds.is_empty()).then(|| {
             let mut grid = div().flex().flex_row().gap(px(10.0)).flex_wrap();
@@ -785,12 +831,46 @@ impl StreuenApp {
                                 .on_click(cx.listener(|this, _, _, cx| this.toggle_video(cx)))
                             }))
                             .child(
+                                pill_button(
+                                    "stage-popout",
+                                    if popped_out {
+                                        "↗ Focus Window"
+                                    } else {
+                                        "↗ Pop Out"
+                                    },
+                                    if popped_out {
+                                        palette.accent
+                                    } else {
+                                        palette.surface_elevated
+                                    },
+                                    if popped_out {
+                                        palette.accent_fg
+                                    } else {
+                                        palette.text_primary
+                                    },
+                                    palette.border,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| this.pop_out_call(window, cx))),
+                            )
+                            .children(popped_out.then(|| {
+                                pill_button(
+                                    "stage-dock",
+                                    "↙ Dock",
+                                    palette.surface_elevated,
+                                    palette.text_primary,
+                                    palette.border,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.dock_call_window(cx)))
+                            }))
+                            .child(
                                 danger_button("stage-drop", "Drop", palette)
                                     .on_click(cx.listener(|this, _, _, cx| this.drop_call(cx))),
                             ),
                     ),
             )
-            // Video grid (if video frames present)
+            // Popped-out banner (when call is in a separate window)
+            .children(popped_out_notice)
+            // Video grid (if inline video frames present)
             .children(video_grid_el)
             // Participant roster
             .child(roster_el)

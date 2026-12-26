@@ -27,6 +27,9 @@ pub struct ChatWindowProps {
     pub on_toggle_mute: Callback<()>,
     pub on_toggle_deafen: Callback<()>,
     pub on_toggle_video: Callback<()>,
+    pub on_pop_out_call: Callback<()>,
+    pub on_dock_call: Callback<()>,
+    pub call_popped_out: bool,
 }
 
 pub struct ChatWindow {
@@ -152,6 +155,14 @@ impl Component for ChatWindow {
             let cb = ctx.props().on_toggle_video.clone();
             Callback::from(move |_| cb.emit(()))
         };
+        let on_popout = {
+            let cb = ctx.props().on_pop_out_call.clone();
+            Callback::from(move |_| cb.emit(()))
+        };
+        let on_dock = {
+            let cb = ctx.props().on_dock_call.clone();
+            Callback::from(move |_| cb.emit(()))
+        };
 
         html! {
             <div class="streuen-chat-window">
@@ -213,6 +224,21 @@ impl Component for ChatWindow {
                                                                     }
                                                                 } else {
                                                                     html! {}
+                                                                }
+                                                            }
+                                                            {
+                                                                if ctx.props().call_popped_out {
+                                                                    html! {
+                                                                        <button type="button" class="streuen-call-btn" onclick={on_dock.clone()}>
+                                                                            { "↙ Dock" }
+                                                                        </button>
+                                                                    }
+                                                                } else {
+                                                                    html! {
+                                                                        <button type="button" class="streuen-call-btn primary" onclick={on_popout.clone()}>
+                                                                            { "↗ Pop Out" }
+                                                                        </button>
+                                                                    }
                                                                 }
                                                             }
                                                             <button type="button" class="streuen-call-btn danger" onclick={on_drop.clone()}>

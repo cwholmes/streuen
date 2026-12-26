@@ -6,7 +6,7 @@ pub mod media;
 
 pub use app::ChatApp;
 pub use call::{
-    ActiveCallSnapshot, CallParticipant, CallSignalAction, DEFAULT_MEDIA_MAX_HOPS,
+    ActiveCallSnapshot, CallParticipant, CallReadHandle, CallSignalAction, DEFAULT_MEDIA_MAX_HOPS,
     EncryptedMediaKind, MediaFrameWire, MediaLane, MediaRelayRouter, PacketOrderDecision,
     VideoFrame,
 };
@@ -1454,5 +1454,124 @@ mod tests {
 
         alice.drop_call().unwrap();
         bob.drop_call().unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn duplicate_dials_to_same_peer_are_deduplicated_without_errors() {
+        use std::time::Duration;
+
+        async fn wait_for_listen_addr(app: &mut ChatApp) -> Multiaddr {
+            for _ in 0..100 {
+                for ev in app.drain_events() {
+                    if let ToApp::ListeningOn(addr) = ev {
+                        return addr;
+                    }
+                }
+                if let Some(addr) = app.listen_addrs().first().cloned() {
+                    return addr;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            panic!("timed out waiting for listen address");
+        }
+
+        let mut alice =
+            ChatApp::with_storage("Alice".into(), "Laptop".into(), Box::new(MemoryStorage::new()))
+                .unwrap();
+        let mut bob =
+            ChatApp::with_storage("Bob".into(), "Desktop".into(), Box::new(MemoryStorage::new()))
+                .unwrap();
+
+        alice.chat_dispatch(ToChat::ListenOn("/ip4/127.0.0.1/tcp/0".parse().unwrap()));
+        bob.chat_dispatch(ToChat::ListenOn("/ip4/127.0.0.1/tcp/0".parse().unwrap()));
+        let _ = wait_for_listen_addr(&mut alice).await;
+        let bob_addr = wait_for_listen_addr(&mut bob).await;
+
+        let bob_peer = bob.device_peer_id();
+        let mut bob_full_addr = bob_addr.clone();
+        bob_full_addr.push(::libp2p::multiaddr::Protocol::P2p(bob_peer));
+
+        // Establish initial connection via ContactTicket.
+        let bob_ticket = bob.create_contact_ticket().unwrap();
+        alice.add_contact_ticket(bob_ticket).unwrap();
+
+        let mut alice_connected_count = 0usize;
+        let mut alice_errors = Vec::new();
+        for _ in 0..100 {
+            let _ = bob.drain_events();
+            for ev in alice.drain_events() {
+                match ev {
+                    ToApp::PeerConnected(p) if p == bob_peer => alice_connected_count += 1,
+                    ToApp::Error(e) => alice_errors.push(e),
+                    _ => {}
+                }
+            }
+            if alice_connected_count >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(alice_connected_count, 1, "expected initial PeerConnected");
+        assert!(alice_errors.is_empty(), "unexpected errors: {alice_errors:?}");
+
+        // Issue repeated redundant DialAddr / DialPeerAddrs / Connect calls to the same already-connected peer.
+        for _ in 0..5 {
+            alice.chat_dispatch(ToChat::DialAddr(bob_full_addr.clone()));
+            alice.chat_dispatch(ToChat::DialPeerAddrs {
+                peer_id: bob_peer,
+                addrs: vec![bob_addr.clone()],
+            });
+            alice.chat_dispatch(ToChat::Connect(bob_peer));
+        }
+
+        for _ in 0..20 {
+            let _ = bob.drain_events();
+            for ev in alice.drain_events() {
+                match ev {
+                    ToApp::PeerConnected(p) if p == bob_peer => alice_connected_count += 1,
+                    ToApp::Error(e) => alice_errors.push(e),
+                    _ => {}
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        assert_eq!(
+            alice_connected_count, 1,
+            "redundant dials must not emit duplicate PeerConnected events"
+        );
+        assert!(
+            alice_errors.is_empty(),
+            "deduplicated dials must not surface DialPeerConditionFalse errors: {alice_errors:?}"
+        );
+        assert_eq!(alice.connected_peer_count(), 1);
+    }
+
+    #[test]
+    fn strip_p2p_preserves_relay_circuit_prefix() {
+        let relay = ::libp2p::identity::Keypair::generate_ed25519()
+            .public()
+            .to_peer_id();
+        let target = ::libp2p::identity::Keypair::generate_ed25519()
+            .public()
+            .to_peer_id();
+
+        let direct: Multiaddr = format!("/ip4/127.0.0.1/tcp/4001/p2p/{target}")
+            .parse()
+            .unwrap();
+        assert_eq!(
+            crate::libp2p::strip_p2p_for_test(&direct).to_string(),
+            "/ip4/127.0.0.1/tcp/4001"
+        );
+
+        let relayed: Multiaddr =
+            format!("/ip4/1.2.3.4/tcp/4001/p2p/{relay}/p2p-circuit/p2p/{target}")
+                .parse()
+                .unwrap();
+        assert_eq!(
+            crate::libp2p::strip_p2p_for_test(&relayed).to_string(),
+            format!("/ip4/1.2.3.4/tcp/4001/p2p/{relay}/p2p-circuit")
+        );
     }
 }

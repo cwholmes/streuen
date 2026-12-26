@@ -103,6 +103,10 @@ impl StreuenApp {
                             .child(shortcut_row("Ctrl + U", "Toggle Microphone Mute"))
                             .child(shortcut_row("Ctrl + F", "Toggle Speaker Deafen"))
                             .child(shortcut_row("Ctrl + Shift + V", "Toggle Camera (Video Calls)"))
+                            .child(shortcut_row(
+                                "Ctrl + O / Cmd + Shift + O",
+                                "Pop Out Active Call to Window",
+                            ))
                             .child(shortcut_row("Ctrl + X", "Drop / Leave Active Call")),
                     )
                     // Right column: Text Editing & Storage / Security

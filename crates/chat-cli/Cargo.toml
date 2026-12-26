@@ -11,6 +11,7 @@ crossterm = { workspace = true, features = ["event-stream"] }
 directories = { workspace = true }
 futures = { workspace = true }
 ratatui = { workspace = true }
+streuen-call-ui = { workspace = true, features = ["gpui"] }
 streuen-chat = { workspace = true }
 streuen-storage = { workspace = true }
 tokio = { workspace = true, features = ["full"] }

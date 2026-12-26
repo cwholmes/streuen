@@ -5,21 +5,25 @@ rust-version.workspace = true
 edition.workspace = true
 
 [dependencies]
-color-eyre = { workspace = true }
-directories = { workspace = true }
-gpui = { workspace = true, features = ["runtime_shaders"] }
+gpui = { workspace = true, default-features = false }
 image = { version = "0.25", default-features = false }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 smallvec = "1"
+streuen-call-ui = { workspace = true, features = ["gpui"] }
 streuen-chat = { workspace = true }
 streuen-storage = { workspace = true }
-tokio = { workspace = true, features = ["full"] }
 tracing = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+color-eyre = { workspace = true }
+directories = { workspace = true }
+gpui_platform = { workspace = true, default-features = false, features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
+tokio = { workspace = true, features = ["full"] }
 tracing-error = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 
-[dependencies.libp2p]
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies.libp2p]
 workspace = true
 features = [
     "ed25519",
@@ -43,4 +47,54 @@ features = [
     "tcp",
     "quic",
     "dns",
+]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+futures-timer = { workspace = true }
+getrandom = { workspace = true, features = ["wasm_js"] }
+gpui_platform = { workspace = true, default-features = false }
+js-sys = { workspace = true }
+tracing-wasm = { workspace = true }
+wasm-bindgen = { workspace = true }
+wasm-bindgen-futures = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies.libp2p]
+workspace = true
+features = [
+    "ed25519",
+    "ecdsa",
+    "secp256k1",
+    "identify",
+    "ping",
+    "macros",
+    "kad",
+    "webrtc-websys",
+    "websocket-websys",
+    "request-response",
+    "cbor",
+    "dcutr",
+    "gossipsub",
+    "relay",
+    "rendezvous",
+    "noise",
+    "yamux",
+    "tls",
+]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies.web-sys]
+workspace = true
+features = [
+    "AudioBuffer",
+    "AudioBufferSourceNode",
+    "AudioContext",
+    "AudioDestinationNode",
+    "AudioNode",
+    "AudioParam",
+    "GainNode",
+    "MediaDeviceInfo",
+    "MediaDeviceKind",
+    "MediaDevices",
+    "Navigator",
+    "Storage",
+    "Window",
 ]

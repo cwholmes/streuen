@@ -1,17 +1,15 @@
-use std::sync::Arc;
-
-use gpui::{
-    App, Application, Bounds, Focusable, TitlebarOptions, WindowBounds, WindowOptions, prelude::*,
-    px, size,
-};
-use streuen_chat_gui::{
-    app::{StreuenApp, bind_app_keys},
-    config::ProjectConfig,
-    logging,
-    text_input::bind_text_input_keys,
-};
-
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> color_eyre::Result<()> {
+    use std::sync::Arc;
+
+    use gpui::{App, Bounds, Focusable, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
+    use streuen_chat_gui::{
+        app::{StreuenApp, bind_app_keys},
+        config::ProjectConfig,
+        logging,
+        text_input::bind_text_input_keys,
+    };
+
     color_eyre::install()?;
 
     let project_config = Arc::new(ProjectConfig::new()?);
@@ -23,11 +21,12 @@ fn main() -> color_eyre::Result<()> {
             .build()?,
     );
 
-    Application::new().run(move |cx: &mut App| {
+    gpui_platform::application().run(move |cx: &mut App| {
         bind_app_keys(cx);
         bind_text_input_keys(cx);
+        streuen_call_ui::gpui::bind_call_window_keys(cx);
 
-        cx.on_window_closed(|cx| {
+        cx.on_window_closed(|cx, _window_id| {
             if cx.windows().is_empty() {
                 cx.quit();
             }
@@ -38,32 +37,42 @@ fn main() -> color_eyre::Result<()> {
         let cfg = Arc::clone(&project_config);
         let rt = Arc::clone(&tokio_rt);
 
-        let window = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(840.0), px(560.0))),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("Streuen".into()),
-                        ..Default::default()
-                    }),
+        let opening = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(840.0), px(560.0))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Streuen".into()),
                     ..Default::default()
-                },
-                move |window, cx| {
-                    let entity = cx.new(|cx| {
-                        StreuenApp::new(&cfg, Arc::clone(&rt), cx)
-                            .expect("Failed to initialize Streuen P2P chat app")
-                    });
-                    let focus = entity.read(cx).focus_handle(cx);
-                    window.focus(&focus);
-                    entity
-                },
-            )
-            .expect("Failed to open Streuen window");
+                }),
+                ..Default::default()
+            },
+            move |window, cx| {
+                let entity = cx.new(|cx| {
+                    StreuenApp::new(&cfg, Arc::clone(&rt), cx)
+                        .expect("Failed to initialize Streuen P2P chat app")
+                });
+                let focus = entity.read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
+                entity
+            },
+        );
 
-        let _ = window;
-        cx.activate(true);
+        cx.spawn(async move |cx| {
+            if let Err(err) = opening.await {
+                tracing::error!("Failed to open Streuen window: {err}");
+                cx.update(|cx| cx.quit());
+            } else {
+                cx.update(|cx| cx.activate(true));
+            }
+        })
+        .detach();
     });
 
     Ok(())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn main() {
+    streuen_chat_gui::web::run_web_app();
 }

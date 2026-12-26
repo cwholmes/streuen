@@ -8,7 +8,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Widget},
 };
-use streuen_chat::{ActiveCallSnapshot, CallParticipant, VideoFrame};
+use streuen_chat::{ActiveCallSnapshot, CallParticipant};
 use streuen_storage::{ChannelInfo, ChannelKind, ContactRecord, ConversationId, MessageBlock, UserId};
 
 use crate::event::{AppEvent, EventSender};
@@ -47,6 +47,7 @@ pub struct Channels {
     messages_by_channel: HashMap<ConversationId, Vec<MessageBlock>>,
     call_participants_by_channel: HashMap<ConversationId, Vec<CallParticipant>>,
     active_call: Option<ActiveCallSnapshot>,
+    call_window_open: bool,
     selected_idx: usize,
     focus: ChannelFocus,
     show_members: bool,
@@ -67,6 +68,7 @@ impl Channels {
             messages_by_channel: HashMap::new(),
             call_participants_by_channel: HashMap::new(),
             active_call: None,
+            call_window_open: false,
             selected_idx: 0,
             focus: ChannelFocus::Sidebar,
             show_members: true,
@@ -103,7 +105,11 @@ impl Channels {
         } else if self.focus == ChannelFocus::Composer {
             "Enter: Send  Esc/Tab: Sidebar  PgUp/PgDn: Scroll  Ctrl+N: New  Ctrl+I: Invite"
         } else if self.active_call.is_some() {
-            "j/k: Select  c: Join  x: Drop Call  u: Mute  f: Deafen  v: Video  n: New  i: Invite  Enter: Chat"
+            if self.call_window_open {
+                "j/k: Select  o: Focus Call Window  O: Close Window  u: Mute  f: Deafen  v: Video  x: Drop  Enter: Chat"
+            } else {
+                "j/k: Select  o: Pop Out Call  x: Drop Call  u: Mute  f: Deafen  v: Video  n: New  i: Invite  Enter: Chat"
+            }
         } else if self
             .selected_channel()
             .map(|c| c.kind.is_call_channel())
@@ -149,6 +155,10 @@ impl Channels {
         }
     }
 
+    pub fn set_call_window_open(&mut self, open: bool) {
+        self.call_window_open = open;
+    }
+
     pub fn refresh(&mut self, chat_app: &streuen_chat::ChatApp) {
         let prev_selected = self
             .selected_channel()
@@ -175,7 +185,7 @@ impl Channels {
             self.nicknames.insert(c.user_id.clone(), c.nickname.clone());
         }
 
-        self.active_call = chat_app.active_call();
+        self.active_call = chat_app.active_call_light().map(|(s, _, _)| s);
         self.members_by_channel.clear();
         self.messages_by_channel.clear();
         self.call_participants_by_channel.clear();
@@ -359,28 +369,25 @@ impl Widget for &Channels {
             List::new(items).block(sidebar_block).render(cols[0], buf);
         }
 
-        // Center pane: optional Call Stage (for Voice/Video or persistent active call) + Messages + Composer
+        // Center pane: optional Call Stage (for Voice/Video) + Messages + Composer.
+        // Video is never rendered in the terminal window — only in the popped-out call window.
         let selected_is_call = self
             .selected_channel()
             .map(|c| c.kind.is_call_channel())
             .unwrap_or(false);
         let in_selected_call = self.is_in_selected_call();
-        let has_video_stage = in_selected_call
-            && self
-                .active_call
-                .as_ref()
-                .map(|c| {
-                    c.channel_kind.supports_video()
-                        && (c.local_video_frame.is_some() || !c.remote_video_frames.is_empty())
-                })
-                .unwrap_or(false);
 
         let call_panel_height = if selected_is_call {
-            if has_video_stage {
-                let max_stage = cols[1].height.saturating_sub(6).max(8);
-                ((cols[1].height * 58) / 100).clamp(9, 22).min(max_stage)
-            } else if in_selected_call {
-                9.min(cols[1].height.saturating_sub(5).max(6))
+            if in_selected_call {
+                let participant_rows = self
+                    .active_call
+                    .as_ref()
+                    .map(|c| c.participants.len() as u16)
+                    .unwrap_or(1);
+                let desired = 7 + participant_rows;
+                desired
+                    .clamp(9, 14)
+                    .min(cols[1].height.saturating_sub(5).max(6))
             } else {
                 6
             }
@@ -408,6 +415,7 @@ impl Widget for &Channels {
             render_call_stage_panel(
                 self.selected_channel(),
                 self.active_call.as_ref(),
+                self.call_window_open,
                 &self.call_participants_by_channel,
                 &self.local_user_id,
                 &self.nicknames,
@@ -533,10 +541,13 @@ impl Widget for &Channels {
     }
 }
 
-/// Render the Voice/Video Call Stage panel (or compact active-call strip when viewing another channel).
+/// Render the Voice/Video Call Stage panel (text controls & roster only; video is shown only
+/// once the call is popped out to a dedicated window).
+#[allow(clippy::too_many_arguments)]
 fn render_call_stage_panel(
     selected_channel: Option<&ChannelInfo>,
     active_call: Option<&ActiveCallSnapshot>,
+    call_window_open: bool,
     call_participants_by_channel: &HashMap<ConversationId, Vec<CallParticipant>>,
     local_user_id: &UserId,
     nicknames: &HashMap<UserId, String>,
@@ -658,20 +669,14 @@ fn render_call_stage_panel(
             return;
         };
 
-        let show_video = call.channel_kind.supports_video()
-            && inner.height >= 5
-            && (call.local_video_frame.is_some() || !call.remote_video_frames.is_empty());
-
-        if show_video {
-            let split = Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([Constraint::Percentage(44), Constraint::Percentage(56)])
-                .split(inner);
-            render_call_info_and_roster(call, local_user_id, nicknames, split[0], buf);
-            render_video_grid(call, nicknames, split[1], buf);
-        } else {
-            render_call_info_and_roster(call, local_user_id, nicknames, inner, buf);
-        }
+        render_call_info_and_roster(
+            call,
+            call_window_open,
+            local_user_id,
+            nicknames,
+            inner,
+            buf,
+        );
     } else {
         let callers = call_participants_by_channel
             .get(&ch.conversation_id)
@@ -721,6 +726,7 @@ fn render_call_stage_panel(
 
 fn render_call_info_and_roster(
     call: &ActiveCallSnapshot,
+    call_window_open: bool,
     local_user_id: &UserId,
     nicknames: &HashMap<UserId, String>,
     area: Rect,
@@ -779,6 +785,32 @@ fn render_call_info_and_roster(
             },
         ));
     }
+    ctrl_spans.push(Span::raw(" "));
+    ctrl_spans.push(Span::styled(
+        if call_window_open {
+            " [o] Focus Window ↗ "
+        } else {
+            " [o] Pop Out ↗ "
+        },
+        if call_window_open {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Magenta)
+                .add_modifier(Modifier::BOLD)
+        },
+    ));
+    if call_window_open {
+        ctrl_spans.push(Span::raw(" "));
+        ctrl_spans.push(Span::styled(
+            " [O] Close Window ",
+            Style::default().fg(Color::White).bg(Color::DarkGray),
+        ));
+    }
     lines.push(Line::from(ctrl_spans));
 
     // Engine & packet telemetry
@@ -790,12 +822,17 @@ fn render_call_info_and_roster(
         ),
     ]));
     if call.channel_kind.supports_video() {
+        let video_hint = if call_window_open {
+            format!("{} · Video open in popped-out window", call.video_engine_status)
+        } else {
+            format!(
+                "{} · Video shown only when popped out (press [o] or Ctrl+O)",
+                call.video_engine_status
+            )
+        };
         lines.push(Line::from(vec![
             Span::styled("  Video:   ", Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                call.video_engine_status.clone(),
-                Style::default().fg(Color::Magenta),
-            ),
+            Span::styled(video_hint, Style::default().fg(Color::Magenta)),
         ]));
     }
     let relay_suffix = if call.relayed_tx_packets > 0 || call.relayed_rx_packets > 0 {
@@ -859,76 +896,6 @@ fn render_call_info_and_roster(
     }
 
     Paragraph::new(lines).render(area, buf);
-}
-
-/// Render local and/or remote RGB24 `VideoFrame`s using truecolor Unicode half-blocks (`▀`).
-fn render_video_grid(
-    call: &ActiveCallSnapshot,
-    nicknames: &HashMap<UserId, String>,
-    area: Rect,
-    buf: &mut Buffer,
-) {
-    let mut feeds: Vec<(String, &VideoFrame)> = Vec::new();
-    for (uid, frame) in &call.remote_video_frames {
-        let label = nicknames
-            .get(uid)
-            .cloned()
-            .unwrap_or_else(|| uid.short());
-        feeds.push((label, frame));
-    }
-    if let Some(ref local) = call.local_video_frame {
-        feeds.push(("You (Preview)".to_string(), local));
-    }
-    if feeds.is_empty() || area.width < 6 || area.height < 3 {
-        return;
-    }
-
-    // Show up to 2 side-by-side feeds in the terminal stage.
-    let count = feeds.len().min(2);
-    let constraints: Vec<Constraint> = (0..count)
-        .map(|_| Constraint::Ratio(1, count as u32))
-        .collect();
-    let panes = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints(constraints)
-        .split(area);
-
-    for (idx, (label, frame)) in feeds.into_iter().take(count).enumerate() {
-        let pane = panes[idx];
-        let block = Block::default()
-            .title(format!(" 📹 {label} "))
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::Magenta));
-        let inner = block.inner(pane);
-        block.render(pane, buf);
-        render_rgb_halfblock_frame(frame, inner, buf);
-    }
-}
-
-pub(crate) fn render_rgb_halfblock_frame(frame: &VideoFrame, area: Rect, buf: &mut Buffer) {
-    if !frame.is_valid() || area.width == 0 || area.height == 0 {
-        return;
-    }
-    let cols = area.width as usize;
-    let rows = area.height as usize;
-    let fw = frame.width as usize;
-    let fh = frame.height as usize;
-
-    for row in 0..rows {
-        let y_top = ((row * 2) * fh) / (rows * 2).max(1);
-        let y_bot = ((row * 2 + 1) * fh) / (rows * 2).max(1);
-        for col in 0..cols {
-            let x = (col * fw) / cols.max(1);
-            let (tr, tg, tb) = frame.pixel(x as u16, y_top as u16);
-            let (br, bg, bb) = frame.pixel(x as u16, y_bot as u16);
-            if let Some(cell) = buf.cell_mut((area.x + col as u16, area.y + row as u16)) {
-                cell.set_symbol("▀")
-                    .set_fg(Color::Rgb(tr, tg, tb))
-                    .set_bg(Color::Rgb(br, bg, bb));
-            }
-        }
-    }
 }
 
 pub fn format_vu_bar(level: u8, width: usize) -> String {
@@ -1385,6 +1352,18 @@ impl super::Handler for Channels {
                         .unwrap_or(false)
                     {
                         event_sender.send(AppEvent::ToggleVideo)?;
+                    }
+                    Ok(())
+                }
+                KeyCode::Char('o') => {
+                    if self.active_call.is_some() {
+                        event_sender.send(AppEvent::PopOutCall)?;
+                    }
+                    Ok(())
+                }
+                KeyCode::Char('O') => {
+                    if self.call_window_open {
+                        event_sender.send(AppEvent::DockCallWindow)?;
                     }
                     Ok(())
                 }

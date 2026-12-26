@@ -1,7 +1,11 @@
 pub mod app;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod config;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod logging;
 pub mod text_input;
 pub mod theme;
 pub mod video;
 pub mod views;
+#[cfg(target_arch = "wasm32")]
+pub mod web;

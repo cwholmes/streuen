@@ -1,7 +1,13 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_timer::Delay;
+use streuen_call_ui::{
+    CallCommand, CallCommandSink, CallDataSource, CallWindowConfig, CallWindowController,
+    CallWindowTheme, FnCommandSink, PopOutOutcome,
+    yew::{YewCallWindow, YewCallWindowBackend},
+};
 use streuen_chat::{
     ActiveCallSnapshot, ChatApp, ContactTicket, DeviceInventory, PairingTicket, app,
     media::generate_test_pattern_frame,
@@ -36,6 +42,9 @@ pub enum AppMsg {
     ToggleMute,
     ToggleDeafen,
     ToggleVideo,
+    PopOutCall,
+    DockCallWindow,
+    CallWindowClosed,
     UpdateMediaSettings(MediaSettings),
     RefreshMediaDevices,
     DevicesEnumerated(DeviceInventory),
@@ -50,6 +59,7 @@ pub enum AppMsg {
 
 pub struct App {
     chat_app: ChatApp,
+    call_window: CallWindowController<YewCallWindowBackend>,
     last_pairing_ticket: Option<String>,
     status_message: Option<String>,
     device_inventory: DeviceInventory,
@@ -85,6 +95,7 @@ impl Component for App {
 
         Self {
             chat_app,
+            call_window: CallWindowController::new(YewCallWindowBackend::new()),
             last_pairing_ticket: None,
             status_message: None,
             device_inventory,
@@ -209,6 +220,7 @@ impl Component for App {
             }
             AppMsg::DropCall => {
                 let _ = self.chat_app.drop_call();
+                self.call_window.dock();
                 self.status_message = Some("Dropped from call".to_string());
                 self.revision += 1;
                 true
@@ -244,6 +256,69 @@ impl Component for App {
                     });
                     self.revision += 1;
                 }
+                true
+            }
+            AppMsg::PopOutCall => {
+                let Some((snap, _, _)) = self.chat_app.active_call_light() else {
+                    self.status_message =
+                        Some("Join a voice or video call first to pop it out".to_string());
+                    return true;
+                };
+                let config = CallWindowConfig::for_call(
+                    &snap,
+                    CallWindowTheme::dark_default(),
+                    "Dock to App",
+                );
+                let data_source: Arc<dyn CallDataSource> =
+                    Arc::new(self.chat_app.call_read_handle());
+                let (cmd_tx, mut cmd_rx) = futures_channel::mpsc::unbounded::<CallCommand>();
+                let link = ctx.link().clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    use futures::StreamExt;
+                    while let Some(cmd) = cmd_rx.next().await {
+                        let msg = match cmd {
+                            CallCommand::ToggleMute => AppMsg::ToggleMute,
+                            CallCommand::ToggleDeafen => AppMsg::ToggleDeafen,
+                            CallCommand::ToggleVideo => AppMsg::ToggleVideo,
+                            CallCommand::DropCall => AppMsg::DropCall,
+                            CallCommand::WindowClosed => AppMsg::CallWindowClosed,
+                        };
+                        link.send_message(msg);
+                    }
+                });
+                let commands: Arc<dyn CallCommandSink> = Arc::new(FnCommandSink::new(move |cmd| {
+                    let _ = cmd_tx.unbounded_send(cmd);
+                }));
+                match self.call_window.pop_out((), config, data_source, commands) {
+                    Ok(PopOutOutcome::Opened) => {
+                        self.status_message = Some("Popped out call into call window".to_string());
+                    }
+                    Ok(PopOutOutcome::FocusedExisting) => {
+                        self.status_message = Some("Call window is already open".to_string());
+                    }
+                    Err(e) => {
+                        self.status_message = Some(format!("Pop out failed: {e}"));
+                    }
+                }
+                self.revision += 1;
+                true
+            }
+            AppMsg::DockCallWindow => {
+                if self.call_window.dock() {
+                    self.status_message = Some("Docked call back into main view".to_string());
+                    self.revision += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            AppMsg::CallWindowClosed => {
+                self.call_window
+                    .sync_has_active_call(self.chat_app.active_call_light().is_some());
+                if self.chat_app.active_call_light().is_some() {
+                    self.status_message = Some("Call docked back into main view".to_string());
+                }
+                self.revision += 1;
                 true
             }
             AppMsg::UpdateMediaSettings(settings) => {
@@ -413,6 +488,10 @@ impl Component for App {
         let toggle_mute_cb = ctx.link().callback(|_| AppMsg::ToggleMute);
         let toggle_deafen_cb = ctx.link().callback(|_| AppMsg::ToggleDeafen);
         let toggle_video_cb = ctx.link().callback(|_| AppMsg::ToggleVideo);
+        let pop_out_call_cb = ctx.link().callback(|_| AppMsg::PopOutCall);
+        let dock_call_cb = ctx.link().callback(|_| AppMsg::DockCallWindow);
+        let call_popped_out = self.call_window.is_open();
+        let call_window_slot = self.call_window.backend().slot();
         let update_media_settings_cb = ctx.link().callback(AppMsg::UpdateMediaSettings);
         let refresh_devices_cb = ctx.link().callback(|_| AppMsg::RefreshMediaDevices);
         let send_message_cb = ctx
@@ -483,10 +562,14 @@ impl Component for App {
                     toggle_mute_cb={toggle_mute_cb}
                     toggle_deafen_cb={toggle_deafen_cb}
                     toggle_video_cb={toggle_video_cb}
+                    pop_out_call_cb={pop_out_call_cb}
+                    dock_call_cb={dock_call_cb}
+                    call_popped_out={call_popped_out}
                     update_media_settings_cb={update_media_settings_cb}
                     refresh_devices_cb={refresh_devices_cb}
                     send_message_cb={send_message_cb}
                 />
+                <YewCallWindow slot={call_window_slot} />
             </>
         }
     }

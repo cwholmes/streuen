@@ -2,14 +2,17 @@
 
 use futures_channel::mpsc::UnboundedSender;
 use libp2p::{
-    Multiaddr, PeerId, autonat,
+    Multiaddr, PeerId, autonat, connection_limits,
     core::{Endpoint, transport::PortUse},
     dcutr, gossipsub, identify,
     identity::Keypair,
     kad, relay, rendezvous, request_response,
     swarm::{
         ConnectionDenied, ConnectionId, FromSwarm, NetworkBehaviour, THandler, THandlerInEvent,
-        THandlerOutEvent, ToSwarm, behaviour::toggle::Toggle, dummy,
+        THandlerOutEvent, ToSwarm,
+        behaviour::toggle::Toggle,
+        dial_opts::{DialOpts, PeerCondition},
+        dummy,
     },
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -31,8 +34,36 @@ use crate::libp2p::media_stream::{
 };
 use crate::libp2p::protocol::{SyncRequest, SyncResponse};
 
+/// Maximum concurrent pending inbound connections allowed from a single remote source address.
+pub const MAX_PENDING_INCOMING_PER_SOURCE: u32 = 4;
+/// Maximum concurrent pending outbound dial attempts across the swarm.
+pub const MAX_PENDING_OUTGOING_CONNECTIONS: u32 = 16;
+/// Maximum concurrent established inbound connections across the swarm.
+pub const MAX_ESTABLISHED_INCOMING_CONNECTIONS: u32 = 32;
+/// Maximum concurrent established outbound connections across the swarm.
+pub const MAX_ESTABLISHED_OUTGOING_CONNECTIONS: u32 = 32;
+/// Maximum total concurrent established connections (inbound + outbound).
+pub const MAX_ESTABLISHED_CONNECTIONS_TOTAL: u32 = 48;
+/// Maximum concurrent established connections to any single peer.
+///
+/// Set to `2` so brief transport upgrades (e.g. DCUtR hole-punching from a relayed link to a
+/// direct link) can overlap cleanly without allowing unbounded duplicate connections per peer.
+pub const MAX_ESTABLISHED_CONNECTIONS_PER_PEER: u32 = 2;
+
+/// Default connection limits enforced by [`ChatBehaviour`].
+pub fn default_connection_limits() -> connection_limits::ConnectionLimits {
+    connection_limits::ConnectionLimits::default()
+        .with_max_pending_incoming_per_source(Some(MAX_PENDING_INCOMING_PER_SOURCE))
+        .with_max_pending_outgoing(Some(MAX_PENDING_OUTGOING_CONNECTIONS))
+        .with_max_established_incoming(Some(MAX_ESTABLISHED_INCOMING_CONNECTIONS))
+        .with_max_established_outgoing(Some(MAX_ESTABLISHED_OUTGOING_CONNECTIONS))
+        .with_max_established(Some(MAX_ESTABLISHED_CONNECTIONS_TOTAL))
+        .with_max_established_per_peer(Some(MAX_ESTABLISHED_CONNECTIONS_PER_PEER))
+}
+
 #[derive(NetworkBehaviour)]
 pub struct ChatBehaviour {
+    pub connection_limits: connection_limits::Behaviour,
     pub request_response: request_response::cbor::Behaviour<SyncRequest, SyncResponse>,
     pub media_stream: MediaStreamBehaviour,
     relay_client: Toggle<relay::client::Behaviour>,
@@ -93,6 +124,7 @@ impl ChatBehaviour {
         let mdns = mdns::tokio::Behaviour::new(Default::default(), local_peer_id)?;
 
         Ok(Self {
+            connection_limits: connection_limits::Behaviour::new(default_connection_limits()),
             request_response,
             media_stream: MediaStreamBehaviour::new(
                 media_opener,
@@ -120,8 +152,13 @@ impl ChatBehaviour {
 pub enum ToChat {
     ListenOn(Multiaddr),
     AddBoostrapPeer(Multiaddr),
+    AddBootstrapPeers(Vec<Multiaddr>),
     Connect(PeerId),
     DialAddr(Multiaddr),
+    DialPeerAddrs {
+        peer_id: PeerId,
+        addrs: Vec<Multiaddr>,
+    },
     ConnectContactTicket(ContactTicket),
     RedeemPairingTicket(PairingTicket),
     BroadcastBlock {
@@ -173,7 +210,12 @@ pub enum ToChat {
 pub enum ChatToSwarm {
     ListenOn(Multiaddr),
     AddBoostrapPeer(Multiaddr),
+    AddBootstrapPeers(Vec<Multiaddr>),
     DialAddr(Multiaddr),
+    DialPeerAddrs {
+        peer_id: PeerId,
+        addrs: Vec<Multiaddr>,
+    },
     ConnectContactTicket(ContactTicket),
     RedeemPairingTicket(PairingTicket),
     BroadcastBlock {
@@ -296,10 +338,18 @@ impl NetworkBehaviour for InnerChatBehavior {
                 ToChat::AddBoostrapPeer(addr) => {
                     ToSwarm::GenerateEvent(ChatToSwarm::AddBoostrapPeer(addr))
                 }
+                ToChat::AddBootstrapPeers(addrs) => {
+                    ToSwarm::GenerateEvent(ChatToSwarm::AddBootstrapPeers(addrs))
+                }
                 ToChat::Connect(peer_id) => ToSwarm::Dial {
-                    opts: peer_id.into(),
+                    opts: DialOpts::peer_id(peer_id)
+                        .condition(PeerCondition::DisconnectedAndNotDialing)
+                        .build(),
                 },
                 ToChat::DialAddr(addr) => ToSwarm::GenerateEvent(ChatToSwarm::DialAddr(addr)),
+                ToChat::DialPeerAddrs { peer_id, addrs } => {
+                    ToSwarm::GenerateEvent(ChatToSwarm::DialPeerAddrs { peer_id, addrs })
+                }
                 ToChat::ConnectContactTicket(ticket) => {
                     ToSwarm::GenerateEvent(ChatToSwarm::ConnectContactTicket(ticket))
                 }

@@ -20,8 +20,8 @@ use streuen_storage::{
 };
 
 use crate::call::{
-    ActiveCallSnapshot, CallParticipant, CallRegistry, CallSignalAction, EncryptedMediaKind,
-    LocalCallSession, VideoFrame,
+    ActiveCallSnapshot, CallParticipant, CallReadHandle, CallRegistry, CallSignalAction,
+    EncryptedMediaKind, LocalCallSession, VideoFrame,
 };
 use crate::discovery::{ContactTicket, PairingTicket};
 use crate::libp2p::behaviour::InnerChatBehavior;
@@ -241,11 +241,15 @@ impl ChatApp {
         };
         self.store.lock().unwrap().upsert_contact(record.clone())?;
         self.chat_dispatch(ToChat::BroadcastAccountState);
-        for addr in hint_addrs {
-            self.chat_dispatch(ToChat::DialAddr(addr));
-        }
         if let Some(pid) = dial_peer_id {
-            self.chat_dispatch(ToChat::Connect(pid));
+            self.chat_dispatch(ToChat::DialPeerAddrs {
+                peer_id: pid,
+                addrs: hint_addrs,
+            });
+        } else {
+            for addr in hint_addrs {
+                self.chat_dispatch(ToChat::DialAddr(addr));
+            }
         }
         Ok(record)
     }
@@ -795,6 +799,16 @@ impl ChatApp {
     /// Fetch the latest remote video frame for `user_id` (only call when `remote_video_gens[user_id]` changes).
     pub fn active_call_remote_frame(&self, user_id: &UserId) -> Option<VideoFrame> {
         self.calls.lock().unwrap().remote_video_frame(user_id)
+    }
+
+    /// Create a thread-safe, read-only handle for observing active call state and video frames
+    /// from an external or popped-out call window UI without locking `LocalStore` on the hot path.
+    pub fn call_read_handle(&self) -> CallReadHandle {
+        CallReadHandle::new(
+            self.user_id(),
+            self.calls.clone(),
+            self.store.clone(),
+        )
     }
 
     /// List active call participants for any voice/video channel (even if we have not joined).

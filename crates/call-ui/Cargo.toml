@@ -1,0 +1,58 @@
+[package]
+name = "streuen-call-ui"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+gpui = [
+    "dep:gpui",
+    "dep:gpui_platform",
+    "dep:image",
+    "dep:smallvec",
+    "dep:futures",
+    "dep:futures-channel",
+]
+yew = [
+    "dep:yew",
+    "dep:web-sys",
+    "dep:wasm-bindgen",
+    "dep:wasm-bindgen-futures",
+    "dep:futures-timer",
+]
+
+[dependencies]
+streuen-chat = { workspace = true }
+streuen-storage = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+# Optional GPUI implementation dependencies (shared across native & wasm32)
+futures = { workspace = true, optional = true }
+futures-channel = { workspace = true, optional = true }
+gpui = { workspace = true, default-features = false, optional = true }
+image = { version = "0.25", default-features = false, optional = true }
+smallvec = { version = "1", optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+gpui_platform = { workspace = true, default-features = false, features = ["font-kit", "runtime_shaders", "wayland", "x11"], optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+futures-timer = { workspace = true, optional = true }
+wasm-bindgen = { workspace = true, optional = true }
+wasm-bindgen-futures = { workspace = true, optional = true }
+yew = { workspace = true, features = ["csr"], optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies.web-sys]
+workspace = true
+optional = true
+features = [
+    "CanvasRenderingContext2d",
+    "HtmlCanvasElement",
+    "ImageData",
+    "Window",
+]
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

@@ -1,7 +1,9 @@
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
 use gpui::{Hsla, Rgba, rgb, rgba};
 use serde::{Deserialize, Serialize};
+use streuen_call_ui::{CallWindowTheme, RgbaColor};
 
 /// Light or Dark appearance mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,6 +121,7 @@ pub struct ThemeConfig {
 }
 
 impl ThemeConfig {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn load_or_default(path: &Path) -> Self {
         std::fs::read_to_string(path)
             .ok()
@@ -126,9 +129,28 @@ impl ThemeConfig {
             .unwrap_or_default()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn save(&self, path: &Path) {
         if let Ok(json) = serde_json::to_string_pretty(self) {
             let _ = std::fs::write(path, json);
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn load_or_default_web() -> Self {
+        web_sys::window()
+            .and_then(|w| w.local_storage().ok().flatten())
+            .and_then(|s| s.get_item("streuen_gui_theme").ok().flatten())
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn save_web(&self) {
+        if let Ok(json) = serde_json::to_string(self)
+            && let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten())
+        {
+            let _ = storage.set_item("streuen_gui_theme", &json);
         }
     }
 
@@ -182,6 +204,41 @@ pub struct ThemePalette {
 }
 
 impl gpui::Global for ThemePalette {}
+
+fn hsla_to_rgba_color(color: Hsla) -> RgbaColor {
+    let rgba: Rgba = color.into();
+    RgbaColor::rgba(
+        (rgba.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgba.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgba.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgba.a.clamp(0.0, 1.0) * 255.0).round() as u8,
+    )
+}
+
+impl From<ThemePalette> for CallWindowTheme {
+    fn from(p: ThemePalette) -> Self {
+        Self {
+            window_bg: hsla_to_rgba_color(p.window_bg),
+            stage_bg: hsla_to_rgba_color(p.rail_bg),
+            surface_bg: hsla_to_rgba_color(p.surface_bg),
+            surface_elevated: hsla_to_rgba_color(p.surface_elevated),
+            surface_hover: hsla_to_rgba_color(p.surface_hover),
+            input_bg: hsla_to_rgba_color(p.input_bg),
+            border: hsla_to_rgba_color(p.border),
+            text_primary: hsla_to_rgba_color(p.text_primary),
+            text_secondary: hsla_to_rgba_color(p.text_secondary),
+            text_muted: hsla_to_rgba_color(p.text_muted),
+            accent: hsla_to_rgba_color(p.accent),
+            accent_fg: hsla_to_rgba_color(p.accent_fg),
+            success: hsla_to_rgba_color(p.success),
+            success_fg: hsla_to_rgba_color(p.success_fg),
+            warning: hsla_to_rgba_color(p.warning),
+            warning_fg: hsla_to_rgba_color(p.warning_fg),
+            danger: hsla_to_rgba_color(p.danger),
+            danger_fg: hsla_to_rgba_color(p.danger_fg),
+        }
+    }
+}
 
 fn c(hex: u32) -> Hsla {
     rgb(hex).into()
@@ -461,6 +518,12 @@ mod tests {
                 assert!(light.window_bg.l > 0.85);
                 assert!(dark.text_primary.l > 0.85);
                 assert!(light.text_primary.l < 0.25);
+
+                // Verify ThemePalette -> CallWindowTheme conversion preserves light/dark contrast.
+                let dark_call = CallWindowTheme::from(dark);
+                let light_call = CallWindowTheme::from(light);
+                assert!(dark_call.window_bg.r < 60);
+                assert!(light_call.window_bg.r > 220);
             }
         }
 

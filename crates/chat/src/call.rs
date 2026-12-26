@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 use libp2p::PeerId;
 use serde::{Deserialize, Serialize};
-use streuen_storage::{ChannelKind, ContentHash, ConversationId, UserId, now_ms};
+use streuen_storage::{ChannelKind, ContentHash, ConversationId, LocalStore, UserId, now_ms};
 
 /// Default maximum relay hops for peer-forwarded call media packets (`0` = direct only).
 pub const DEFAULT_MEDIA_MAX_HOPS: u8 = 2;
@@ -697,6 +698,82 @@ impl CallRegistry {
         self.active_session
             .as_ref()
             .map(|s| s.conversation_id.clone())
+    }
+}
+
+/// Thread-safe, read-only handle to active call state, video frames, and participant display names.
+///
+/// Designed to be shared with out-of-band call window UIs (e.g., popped-out windows from
+/// `streuen-chat-cli` or `streuen-chat-gui`) without holding a reference to `ChatApp` or locking
+/// `LocalStore` on the 60 Hz video frame polling hot path.
+#[derive(Clone)]
+pub struct CallReadHandle {
+    local_user_id: UserId,
+    calls: Arc<Mutex<CallRegistry>>,
+    store: Arc<Mutex<LocalStore>>,
+}
+
+impl CallReadHandle {
+    pub(crate) fn new(
+        local_user_id: UserId,
+        calls: Arc<Mutex<CallRegistry>>,
+        store: Arc<Mutex<LocalStore>>,
+    ) -> Self {
+        Self {
+            local_user_id,
+            calls,
+            store,
+        }
+    }
+
+    pub fn local_user_id(&self) -> UserId {
+        self.local_user_id.clone()
+    }
+
+    /// Lightweight snapshot of active call metadata without cloning RGB buffers, paired with
+    /// `(local_video_gen, remote_video_gens)`. Locks only `CallRegistry`.
+    pub fn active_call_light(&self) -> Option<(ActiveCallSnapshot, u64, BTreeMap<UserId, u64>)> {
+        self.calls.lock().unwrap().snapshot_without_frames()
+    }
+
+    /// Fetch the latest local video frame for the active call.
+    pub fn local_video_frame(&self) -> Option<VideoFrame> {
+        self.calls.lock().unwrap().local_video_frame()
+    }
+
+    /// Fetch the latest remote video frame for `user_id`.
+    pub fn remote_video_frame(&self, user_id: &UserId) -> Option<VideoFrame> {
+        self.calls.lock().unwrap().remote_video_frame(user_id)
+    }
+
+    /// Resolve a human-readable display name for `user_id` ("You", contact nickname,
+    /// known display name, active call roster name, or short user ID).
+    pub fn resolve_display_name(&self, user_id: &UserId) -> String {
+        if user_id == &self.local_user_id {
+            return "You".to_string();
+        }
+        if let Ok(store) = self.store.try_lock() {
+            let state = store.account_state_view();
+            if let Some(contact) = state.contacts.get(user_id)
+                && !contact.nickname.trim().is_empty()
+            {
+                return contact.nickname.clone();
+            }
+            if let Some(name) = store.known_display_names().get(user_id)
+                && !name.trim().is_empty()
+            {
+                return name.clone();
+            }
+        }
+        if let Ok(calls) = self.calls.lock()
+            && let Some(session) = calls.active_session.as_ref()
+            && let Some(roster) = calls.rosters.get(&session.conversation_id)
+            && let Some(participant) = roster.values().find(|p| &p.user_id == user_id)
+            && !participant.display_name.trim().is_empty()
+        {
+            return participant.display_name.clone();
+        }
+        user_id.short()
     }
 }
 

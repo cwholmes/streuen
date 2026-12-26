@@ -61,6 +61,9 @@ pub struct ChatProps {
     pub toggle_mute_cb: Callback<()>,
     pub toggle_deafen_cb: Callback<()>,
     pub toggle_video_cb: Callback<()>,
+    pub pop_out_call_cb: Callback<()>,
+    pub dock_call_cb: Callback<()>,
+    pub call_popped_out: bool,
     pub update_media_settings_cb: Callback<MediaSettings>,
     pub refresh_devices_cb: Callback<()>,
     pub send_message_cb: Callback<(ConversationId, String, Option<UserId>)>,
@@ -224,6 +227,14 @@ impl Component for Chat {
             let cb = ctx.props().toggle_video_cb.clone();
             Callback::from(move |_| cb.emit(()))
         };
+        let global_popout = {
+            let cb = ctx.props().pop_out_call_cb.clone();
+            Callback::from(move |_| cb.emit(()))
+        };
+        let global_dock = {
+            let cb = ctx.props().dock_call_cb.clone();
+            Callback::from(move |_| cb.emit(()))
+        };
         let global_drop = {
             let cb = ctx.props().drop_call_cb.clone();
             Callback::from(move |_| cb.emit(()))
@@ -257,6 +268,21 @@ impl Component for Chat {
                                                 }
                                             } else {
                                                 html! {}
+                                            }
+                                        }
+                                        {
+                                            if ctx.props().call_popped_out {
+                                                html! {
+                                                    <button type="button" class="streuen-call-btn" onclick={global_dock}>
+                                                        { "↙ Dock" }
+                                                    </button>
+                                                }
+                                            } else {
+                                                html! {
+                                                    <button type="button" class="streuen-call-btn primary" onclick={global_popout}>
+                                                        { "↗ Pop Out" }
+                                                    </button>
+                                                }
                                             }
                                         }
                                         <button type="button" class="streuen-call-btn danger" onclick={global_drop}>
@@ -320,6 +346,9 @@ impl Component for Chat {
                                             on_toggle_mute={ctx.props().toggle_mute_cb.clone()}
                                             on_toggle_deafen={ctx.props().toggle_deafen_cb.clone()}
                                             on_toggle_video={ctx.props().toggle_video_cb.clone()}
+                                            on_pop_out_call={ctx.props().pop_out_call_cb.clone()}
+                                            on_dock_call={ctx.props().dock_call_cb.clone()}
+                                            call_popped_out={ctx.props().call_popped_out}
                                         />
                                     }
                                 }

@@ -4,22 +4,51 @@ version.workspace = true
 rust-version.workspace = true
 edition.workspace = true
 
+[features]
+default = ["yew-ui"]
+# Current DOM-based Yew WebAssembly UI (uses `streuen-call-ui`'s Yew call window backend)
+yew-ui = [
+    "dep:futures",
+    "dep:futures-channel",
+    "dep:futures-timer",
+    "dep:js-sys",
+    "dep:libp2p",
+    "dep:streuen-chat",
+    "dep:streuen-storage",
+    "dep:tracing",
+    "dep:wasm-bindgen",
+    "dep:wasm-bindgen-futures",
+    "dep:web-sys",
+    "dep:yew",
+    "streuen-call-ui/yew",
+]
+# GPU-accelerated GPUI WebAssembly UI (WebGPU / WebGL2 canvas via `streuen-chat-gui`)
+gpui-ui = [
+    "dep:streuen-chat-gui",
+    "streuen-call-ui/gpui",
+]
+
 [dependencies]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-futures-timer = { workspace = true }
+futures = { workspace = true, optional = true }
+futures-channel = { workspace = true, optional = true }
+futures-timer = { workspace = true, optional = true }
 getrandom = { workspace = true, features = ["wasm_js"] }
-js-sys = { workspace = true }
-streuen-chat = { workspace = true }
-streuen-storage = { workspace = true }
-tracing = { workspace = true }
+js-sys = { workspace = true, optional = true }
+streuen-call-ui = { workspace = true }
+streuen-chat = { workspace = true, optional = true }
+streuen-chat-gui = { workspace = true, optional = true }
+streuen-storage = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
 tracing-wasm = { workspace = true }
-wasm-bindgen = { workspace = true }
-wasm-bindgen-futures = { workspace = true }
-yew = { workspace = true, features = ["csr"] }
+wasm-bindgen = { workspace = true, optional = true }
+wasm-bindgen-futures = { workspace = true, optional = true }
+yew = { workspace = true, features = ["csr"], optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies.libp2p]
 workspace = true
+optional = true
 features = [
     "ed25519",
     "ecdsa",
@@ -32,7 +61,6 @@ features = [
     "websocket-websys",
     "request-response",
     "cbor",
-    "kad",
     "dcutr",
     "gossipsub",
     "relay",
@@ -44,6 +72,7 @@ features = [
 
 [target.'cfg(target_arch = "wasm32")'.dependencies.web-sys]
 workspace = true
+optional = true
 features = [
     "AudioBuffer",
     "AudioBufferSourceNode",

@@ -110,6 +110,7 @@ Streuen runs a single libp2p swarm per node combining:
 
 - **Control & Sync Protocol (`/streuen/sync/0.1.0`):** CBOR `request_response` for identity exchange, Merkle DAG head/block sync, PQ key delivery, device pairing, channel invites, blind mailboxes, and call signaling (`CallSignal`).
 - **Real-Time Media Protocols (`/streuen/media-audio/0.1.0` & `/streuen/media-video/0.1.0`):** Dedicated persistent binary streams with length-prefixed framing, separate voice/video lanes, and bounded drop-oldest queues.
+- **Connection Limits & Deduplication:** `libp2p::connection_limits::Behaviour` enforces total (`48`), inbound (`32`), outbound (`32`), pending, and per-peer (`2`) connection caps; all peer dials use `PeerCondition::DisconnectedAndNotDialing`; duplicate connection handshakes are skipped when `num_established > 1`; bootstrap peers are batched into a single Kademlia bootstrap; and idle non-active connections are pruned after `30s`.
 - **Discovery & NAT Traversal:** `ContactTicket` (`streuen://contact/...`), private daily-rotating rendezvous namespaces & Kademlia provider records, plus native mDNS, UPnP, AutoNAT, Circuit Relay v2 client, and DCUtR hole-punching.
 
 ---

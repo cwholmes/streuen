@@ -6,13 +6,19 @@ pub mod protocol;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use futures_channel::mpsc::{self, UnboundedSender};
 #[cfg(not(target_arch = "wasm32"))]
 use libp2p::mdns;
 use libp2p::{
     Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder, kad, multiaddr, noise, rendezvous,
-    request_response, swarm::SwarmEvent, yamux,
+    request_response,
+    swarm::{
+        DialError, SwarmEvent,
+        dial_opts::{DialOpts, PeerCondition},
+    },
+    yamux,
 };
 use streuen_storage::{
     ContentHash, ConversationId, HybridKemPublicKey, LocalStore, MailboxStore, MessageBlock,
@@ -33,6 +39,10 @@ use crate::libp2p::protocol::{SyncRequest, SyncResponse};
 use crate::media::AudioMixer;
 
 pub const SYNC_PROTOCOL: StreamProtocol = StreamProtocol::new("/streuen/sync/0.1.0");
+
+/// Idle timeout after which connections with no active substreams (e.g. transient DHT peers)
+/// are automatically closed to keep connection counts bounded.
+pub const IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Active one-time pairing secret held on the host device while waiting for a new device to scan/connect.
 #[derive(Clone, Debug)]
@@ -95,14 +105,66 @@ fn emit(shared: &SharedSwarmState, event: ToApp) {
     let _ = shared.app_tx.unbounded_send(event);
 }
 
+/// Strip only a trailing `/p2p/<peer_id>` component while preserving intermediate relay `/p2p/<relay>/p2p-circuit` segments.
 fn strip_p2p(addr: &Multiaddr) -> Multiaddr {
-    let mut out = Multiaddr::empty();
-    for proto in addr.iter() {
-        if !matches!(proto, multiaddr::Protocol::P2p(_)) {
-            out.push(proto);
-        }
+    let mut out = addr.clone();
+    if matches!(out.iter().last(), Some(multiaddr::Protocol::P2p(_))) {
+        let _ = out.pop();
     }
     out
+}
+
+#[cfg(test)]
+pub(crate) fn strip_p2p_for_test(addr: &Multiaddr) -> Multiaddr {
+    strip_p2p(addr)
+}
+
+/// Extract the target `PeerId` from the trailing `/p2p/<peer_id>` component of a multiaddr, if present.
+fn trailing_peer_id(addr: &Multiaddr) -> Option<PeerId> {
+    match addr.iter().last() {
+        Some(multiaddr::Protocol::P2p(peer_id)) => Some(peer_id),
+        _ => None,
+    }
+}
+
+/// Dial `peer_id` (optionally seeding `addrs`) only if we are neither connected to nor already
+/// dialing `peer_id`. Benign `DialError::DialPeerConditionFalse` results are treated as `Ok(())`.
+fn dial_peer_dedup(
+    swarm: &mut Swarm<behaviour::ChatBehaviour>,
+    peer_id: PeerId,
+    addrs: Vec<Multiaddr>,
+) -> Result<(), DialError> {
+    let mut clean_addrs = Vec::with_capacity(addrs.len());
+    for addr in addrs {
+        let clean = strip_p2p(&addr);
+        if clean.is_empty() {
+            continue;
+        }
+        swarm.add_peer_address(peer_id, clean.clone());
+        if let Some(k) = swarm.behaviour_mut().kad.as_mut() {
+            k.add_address(&peer_id, clean.clone());
+        }
+        if !clean_addrs.contains(&clean) {
+            clean_addrs.push(clean);
+        }
+    }
+
+    let opts = if clean_addrs.is_empty() {
+        DialOpts::peer_id(peer_id)
+            .condition(PeerCondition::DisconnectedAndNotDialing)
+            .build()
+    } else {
+        DialOpts::peer_id(peer_id)
+            .addresses(clean_addrs)
+            .condition(PeerCondition::DisconnectedAndNotDialing)
+            .build()
+    };
+
+    match swarm.dial(opts) {
+        Ok(()) => Ok(()),
+        Err(DialError::DialPeerConditionFalse(_)) => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 fn lookup_peer_kem(
@@ -491,6 +553,7 @@ async fn run_swarm_loop(
     let mut connected_peers: HashSet<PeerId> = HashSet::new();
     let mut pending_pairings: HashMap<PeerId, PairingTicket> = HashMap::new();
     let mut peer_kem_cache: HashMap<PeerId, HybridKemPublicKey> = HashMap::new();
+    let mut kad_bootstrapped = false;
 
     loop {
         if let Some(event) = swarm.next().await {
@@ -505,8 +568,19 @@ async fn run_swarm_loop(
                     }
                     emit(&shared, ToApp::ListeningOn(address));
                 }
-                SwarmEvent::ConnectionEstablished { peer_id, .. } => {
-                    tracing::debug!("Connected to peer: {peer_id}");
+                SwarmEvent::ConnectionEstablished {
+                    peer_id,
+                    num_established,
+                    ..
+                } => {
+                    tracing::debug!(
+                        "Connected to peer: {peer_id} (established connections: {num_established})"
+                    );
+                    if num_established.get() > 1 {
+                        // Additional concurrent connection to an already-connected peer (e.g. DCUtR
+                        // upgrade overlap): skip duplicate PeerConnected events & identity handshakes.
+                        continue;
+                    }
                     connected_peers.insert(peer_id);
                     shared.connected_peers.lock().unwrap().insert(peer_id);
                     emit(&shared, ToApp::PeerConnected(peer_id));
@@ -592,18 +666,46 @@ async fn run_swarm_loop(
                             }
                         }
                         ChatToSwarm::AddBoostrapPeer(addr) => {
-                            if let Some(multiaddr::Protocol::P2p(peer_id)) = addr.iter().last() {
+                            if let Some(peer_id) = trailing_peer_id(&addr) {
                                 let dial_addr = strip_p2p(&addr);
                                 if let Some(k) = swarm.behaviour_mut().kad.as_mut() {
                                     let _ = k.add_address(&peer_id, dial_addr);
-                                    let _ = k.bootstrap();
+                                    if !kad_bootstrapped && k.bootstrap().is_ok() {
+                                        kad_bootstrapped = true;
+                                    }
                                 }
                             } else {
                                 tracing::error!("Invalid bootstrap address: {addr}");
                             }
                         }
+                        ChatToSwarm::AddBootstrapPeers(addrs) => {
+                            let mut added_any = false;
+                            for addr in addrs {
+                                if let Some(peer_id) = trailing_peer_id(&addr) {
+                                    let dial_addr = strip_p2p(&addr);
+                                    if let Some(k) = swarm.behaviour_mut().kad.as_mut() {
+                                        let _ = k.add_address(&peer_id, dial_addr);
+                                        added_any = true;
+                                    }
+                                } else {
+                                    tracing::error!("Invalid bootstrap address: {addr}");
+                                }
+                            }
+                            if added_any
+                                && !kad_bootstrapped
+                                && let Some(k) = swarm.behaviour_mut().kad.as_mut()
+                                && k.bootstrap().is_ok()
+                            {
+                                kad_bootstrapped = true;
+                            }
+                        }
                         ChatToSwarm::DialAddr(addr) => {
-                            if let Err(err) = swarm.dial(addr.clone()) {
+                            let dial_res = if let Some(peer_id) = trailing_peer_id(&addr) {
+                                dial_peer_dedup(&mut swarm, peer_id, vec![addr.clone()])
+                            } else {
+                                swarm.dial(addr.clone())
+                            };
+                            if let Err(err) = dial_res {
                                 tracing::error!("Error dialing [{addr}]: {err:?}");
                                 emit(
                                     &shared,
@@ -611,16 +713,20 @@ async fn run_swarm_loop(
                                 );
                             }
                         }
+                        ChatToSwarm::DialPeerAddrs { peer_id, addrs } => {
+                            if let Err(err) = dial_peer_dedup(&mut swarm, peer_id, addrs) {
+                                tracing::error!("Error dialing peer {peer_id}: {err:?}");
+                                emit(
+                                    &shared,
+                                    ToApp::Error(format!("Failed to dial peer {peer_id}: {err}")),
+                                );
+                            }
+                        }
                         ChatToSwarm::ConnectContactTicket(ticket) => {
                             let peer_id = ticket.device_peer_id;
-                            for addr in &ticket.addrs {
-                                let clean = strip_p2p(addr);
-                                swarm.add_peer_address(peer_id, clean.clone());
-                                if let Some(k) = swarm.behaviour_mut().kad.as_mut() {
-                                    k.add_address(&peer_id, clean);
-                                }
-                            }
-                            if let Err(err) = swarm.dial(peer_id) {
+                            if let Err(err) =
+                                dial_peer_dedup(&mut swarm, peer_id, ticket.addrs.clone())
+                            {
                                 tracing::error!("Error dialing contact peer {peer_id}: {err:?}");
                                 emit(
                                     &shared,
@@ -632,13 +738,6 @@ async fn run_swarm_loop(
                         }
                         ChatToSwarm::RedeemPairingTicket(ticket) => {
                             let host_peer_id = ticket.host_peer_id;
-                            for addr in &ticket.addrs {
-                                let clean = strip_p2p(addr);
-                                swarm.add_peer_address(host_peer_id, clean.clone());
-                                if let Some(k) = swarm.behaviour_mut().kad.as_mut() {
-                                    k.add_address(&host_peer_id, clean);
-                                }
-                            }
                             if connected_peers.contains(&host_peer_id) {
                                 let (dev_peer_id, dev_pub, dev_pq_pub, dev_kem_pub, dev_name) = {
                                     let store = shared.store.lock().unwrap();
@@ -662,8 +761,9 @@ async fn run_swarm_loop(
                                     },
                                 );
                             } else {
+                                let addrs = ticket.addrs.clone();
                                 pending_pairings.insert(host_peer_id, ticket);
-                                if let Err(err) = swarm.dial(host_peer_id) {
+                                if let Err(err) = dial_peer_dedup(&mut swarm, host_peer_id, addrs) {
                                     tracing::error!(
                                         "Error dialing pairing host {host_peer_id}: {err:?}"
                                     );
@@ -1073,23 +1173,19 @@ async fn run_swarm_loop(
                     }) => {
                         for reg in registrations {
                             let peer_id = reg.record.peer_id();
-                            for addr in reg.record.addresses() {
-                                swarm.add_peer_address(peer_id, strip_p2p(addr));
-                            }
-                            if !swarm.is_connected(&peer_id) {
-                                let _ = swarm.dial(peer_id);
-                            }
+                            let addrs: Vec<Multiaddr> = reg.record.addresses().to_vec();
+                            let _ = dial_peer_dedup(&mut swarm, peer_id, addrs);
                         }
                     }
                     #[cfg(not(target_arch = "wasm32"))]
                     ChatBehaviourEvent::Mdns(mdns::Event::Discovered(peers)) => {
+                        let mut by_peer: HashMap<PeerId, Vec<Multiaddr>> = HashMap::new();
                         for (peer_id, addr) in peers {
+                            by_peer.entry(peer_id).or_default().push(addr);
+                        }
+                        for (peer_id, addrs) in by_peer {
                             tracing::info!("Peer discovered from mDNS: {peer_id}");
-                            swarm.add_peer_address(peer_id, strip_p2p(&addr));
-                            if swarm.is_connected(&peer_id) {
-                                continue;
-                            }
-                            let _ = swarm.dial(peer_id);
+                            let _ = dial_peer_dedup(&mut swarm, peer_id, addrs);
                         }
                     }
                     #[cfg(not(target_arch = "wasm32"))]
@@ -2276,7 +2372,8 @@ fn build_swarm(
                 video_lifecycle_tx,
             )
         })
-        .unwrap();
+        .unwrap()
+        .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(IDLE_CONNECTION_TIMEOUT));
 
     Ok(builder.build())
 }
@@ -2312,7 +2409,8 @@ fn build_swarm(
                 video_lifecycle_tx,
             )
         })
-        .unwrap();
+        .unwrap()
+        .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(IDLE_CONNECTION_TIMEOUT));
 
     Ok(builder.build())
 }

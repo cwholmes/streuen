@@ -74,6 +74,7 @@ pub struct State {
     active_tab: ActiveTab,
     nav_bar: nav::NavBar,
     active_call: Option<ActiveCallSnapshot>,
+    call_window_open: bool,
     home: home::Home,
     direct_messages: direct_messages::DirectMessages,
     channels: channels::Channels,
@@ -92,7 +93,7 @@ impl State {
         let contacts = chat_app.contacts();
         let channels_list = chat_app.channels();
 
-        let active_call = chat_app.active_call();
+        let active_call = chat_app.active_call_light().map(|(s, _, _)| s);
         let active_call_banner = format_active_call_banner(active_call.as_ref());
 
         let mut nav_bar = nav::NavBar::default();
@@ -134,6 +135,7 @@ impl State {
             active_tab: ActiveTab::Home,
             nav_bar,
             active_call,
+            call_window_open: false,
             home,
             direct_messages,
             channels,
@@ -142,6 +144,11 @@ impl State {
             status: "Ready — press [2] for Direct Messages, [3] for Channels, [5] for Help"
                 .to_string(),
         }
+    }
+
+    pub fn set_call_window_open(&mut self, open: bool) {
+        self.call_window_open = open;
+        self.channels.set_call_window_open(open);
     }
 
     pub fn active_tab(&self) -> ActiveTab {
@@ -243,7 +250,7 @@ impl State {
             }
         }
 
-        self.active_call = chat_app.active_call();
+        self.active_call = chat_app.active_call_light().map(|(s, _, _)| s);
         let active_call_banner = format_active_call_banner(self.active_call.as_ref());
         self.nav_bar.update_counts(
             contacts_len,
@@ -300,7 +307,12 @@ fn format_active_call_banner(call: Option<&ActiveCallSnapshot>) -> Option<String
     ))
 }
 
-fn render_global_active_call_bar(call: &ActiveCallSnapshot, area: Rect, buf: &mut Buffer) {
+fn render_global_active_call_bar(
+    call: &ActiveCallSnapshot,
+    call_window_open: bool,
+    area: Rect,
+    buf: &mut Buffer,
+) {
     let border_color = if call.local_deafened || call.local_muted {
         Color::Yellow
     } else {
@@ -401,6 +413,26 @@ fn render_global_active_call_bar(call: &ActiveCallSnapshot, area: Rect, buf: &mu
 
     spans.push(Span::raw(" "));
     spans.push(Span::styled(
+        if call_window_open {
+            " [Ctrl+O] ↗ WINDOW "
+        } else {
+            " [Ctrl+O] ↗ POP OUT "
+        },
+        if call_window_open {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Magenta)
+                .add_modifier(Modifier::BOLD)
+        },
+    ));
+
+    spans.push(Span::raw(" "));
+    spans.push(Span::styled(
         " [Ctrl+X] ✕ DROP ",
         Style::default()
             .fg(Color::White)
@@ -450,7 +482,7 @@ impl Widget for &State {
         self.nav_bar.render(nav_area, buf);
 
         if let (Some(call), Some(bar_area)) = (&self.active_call, call_bar_area) {
-            render_global_active_call_bar(call, bar_area, buf);
+            render_global_active_call_bar(call, self.call_window_open, bar_area, buf);
         }
 
         match self.active_tab {
@@ -528,20 +560,29 @@ impl Handler for State {
                     KeyCode::Char('v' | 'V') if call.channel_kind.supports_video() => {
                         return event_sender.send(AppEvent::ToggleVideo);
                     }
+                    KeyCode::Char('o' | 'O') => return event_sender.send(AppEvent::PopOutCall),
                     KeyCode::Char('x' | 'X') => return event_sender.send(AppEvent::DropCall),
                     _ => {}
                 }
             }
             // Quick single-key call controls work on ANY tab in Normal mode (not capturing text)
-            if !self.is_capturing_text() && key_event.modifiers.is_empty() {
-                match key_event.code {
-                    KeyCode::Char('u') => return event_sender.send(AppEvent::ToggleMute),
-                    KeyCode::Char('f') => return event_sender.send(AppEvent::ToggleDeafen),
-                    KeyCode::Char('v') if call.channel_kind.supports_video() => {
-                        return event_sender.send(AppEvent::ToggleVideo);
+            if !self.is_capturing_text() {
+                if key_event.modifiers.is_empty() {
+                    match key_event.code {
+                        KeyCode::Char('u') => return event_sender.send(AppEvent::ToggleMute),
+                        KeyCode::Char('f') => return event_sender.send(AppEvent::ToggleDeafen),
+                        KeyCode::Char('v') if call.channel_kind.supports_video() => {
+                            return event_sender.send(AppEvent::ToggleVideo);
+                        }
+                        KeyCode::Char('o') => return event_sender.send(AppEvent::PopOutCall),
+                        KeyCode::Char('x') => return event_sender.send(AppEvent::DropCall),
+                        _ => {}
                     }
-                    KeyCode::Char('x') => return event_sender.send(AppEvent::DropCall),
-                    _ => {}
+                } else if key_event.modifiers == KeyModifiers::SHIFT
+                    && matches!(key_event.code, KeyCode::Char('O'))
+                    && self.call_window_open
+                {
+                    return event_sender.send(AppEvent::DockCallWindow);
                 }
             }
         }
@@ -839,6 +880,11 @@ mod tests {
             rx.try_recv().unwrap(),
             Event::App(AppEvent::ToggleVideo)
         ));
+        state.handle_key(&mut tx, key(KeyCode::Char('o'))).unwrap();
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Event::App(AppEvent::PopOutCall)
+        ));
         state.handle_key(&mut tx, key(KeyCode::Char('x'))).unwrap();
         assert!(matches!(
             rx.try_recv().unwrap(),
@@ -863,6 +909,23 @@ mod tests {
             rx.try_recv().unwrap(),
             Event::App(AppEvent::ToggleVideo)
         ));
+        state.handle_key(&mut tx, key(KeyCode::Char('o'))).unwrap();
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Event::App(AppEvent::PopOutCall)
+        ));
+        state.set_call_window_open(true);
+        state
+            .handle_key(
+                &mut tx,
+                KeyEvent::new(KeyCode::Char('O'), KeyModifiers::SHIFT),
+            )
+            .unwrap();
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Event::App(AppEvent::DockCallWindow)
+        ));
+        state.set_call_window_open(false);
 
         // Switch to Direct Messages, enter Typing mode, and confirm Ctrl+U / Ctrl+F / Ctrl+V / Ctrl+X work even while typing!
         state.handle_key(&mut tx, key(KeyCode::Char('2'))).unwrap();
@@ -902,6 +965,16 @@ mod tests {
         state
             .handle_key(
                 &mut tx,
+                KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+            )
+            .unwrap();
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Event::App(AppEvent::PopOutCall)
+        ));
+        state
+            .handle_key(
+                &mut tx,
                 KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
             )
             .unwrap();
@@ -912,6 +985,7 @@ mod tests {
         state.handle_key(&mut tx, key(KeyCode::Esc)).unwrap();
 
         // 4. Render active Video call + global LIVE CALL bar on every tab onto TestBackend!
+        //    Crucially, verify video frames are NEVER rendered as half-block pixels in the terminal.
         for (w, h) in [(120, 35), (80, 24)] {
             let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
             for tab in [
@@ -925,6 +999,18 @@ mod tests {
                 terminal
                     .draw(|f| f.render_widget(&state, f.area()))
                     .unwrap();
+                if tab == ActiveTab::Channels {
+                    let has_halfblock_video = terminal
+                        .backend()
+                        .buffer()
+                        .content()
+                        .iter()
+                        .any(|cell| cell.symbol() == "▀");
+                    assert!(
+                        !has_halfblock_video,
+                        "Call video must not be rendered inside the terminal window"
+                    );
+                }
             }
         }
 

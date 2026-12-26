@@ -1,6 +1,11 @@
 # `streuen-chat-web` (`crates/chat-web`)
 
-A browser-based peer-to-peer chat UI (branded in the UI as *Decentral Text*) built with [Yew](https://yew.rs/) and compiled to WebAssembly (`wasm32-unknown-unknown`). It is designed to run entirely client-side and be deployed as a static decentralized application on IPFS.
+A browser-based peer-to-peer chat UI compiled to WebAssembly (`wasm32-unknown-unknown`) that can be built with **either**:
+
+- **Yew WASM UI (`yew-ui`, default)** — DOM-based web frontend built with [Yew](https://yew.rs/) and `streuen-call-ui`'s Yew call window backend.
+- **GPUI WASM UI (`gpui-ui`)** — GPU-accelerated web frontend built with `streuen-chat-gui` on GPUI 0.3 (`gpui_platform_web`, WebGPU with automatic WebGL2 fallback) and `streuen-call-ui`'s GPUI overlay backend.
+
+Both frontends run 100% client-side and can be deployed as static decentralized applications (e.g., on IPFS).
 
 ## Prerequisites
 
@@ -10,48 +15,56 @@ A browser-based peer-to-peer chat UI (branded in the UI as *Decentral Text*) bui
   ```
 - [Trunk](https://trunkrs.dev/#install) (WASM web application bundler)
 
-> **Note:** If you manage Rust with `asdf`, run the following after installing `trunk` to add its shim to your `PATH`:
-> ```sh
-> asdf reshim rust
-> ```
+> **Note:** If you manage Rust with `asdf`, run `asdf reshim rust` after installing `trunk`.
 
-## Build & Run (Development)
+## Build & Run
 
-> `getrandom` `0.3` requires the `getrandom_backend="wasm_js"` cfg flag when compiling for `wasm32-unknown-unknown`.
+> `getrandom` requires `--cfg getrandom_backend="wasm_js"` when targeting `wasm32-unknown-unknown`.
 
-### Build WASM Binary
+### 1. Yew WASM UI (`yew-ui`, default)
 
-From the repository root:
+Build the WASM binary from the repository root:
 ```sh
-RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo build --target wasm32-unknown-unknown --bin streuen-chat-web
+RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo build --target wasm32-unknown-unknown -p streuen-chat-web
 ```
 
-### Run Local Dev Server
-
-From `crates/chat-web`:
+Run local dev server from `crates/chat-web`:
 ```sh
 cd crates/chat-web
-RUSTFLAGS='--cfg getrandom_backend="wasm_js"' trunk serve
+RUSTFLAGS='--cfg getrandom_backend="wasm_js"' trunk serve index.html
 ```
 
-### Build Static Bundle (for IPFS / Static Hosting)
-
-From `crates/chat-web`:
+Build static release bundle:
 ```sh
 cd crates/chat-web
-RUSTFLAGS='--cfg getrandom_backend="wasm_js"' trunk build --release
+RUSTFLAGS='--cfg getrandom_backend="wasm_js"' trunk build --release index.html
 ```
 
-This generates static assets (`dist/`) that can be pinned and served directly via IPFS without requiring any backend server.
+### 2. GPUI WASM UI (`gpui-ui`)
 
-## UI Components (`src/chat/`)
+Build the WASM binary from the repository root:
+```sh
+RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo build --target wasm32-unknown-unknown -p streuen-chat-web --no-default-features --features gpui-ui
+```
 
-- **`app.rs` (`App`)** — Initializes `streuen_chat::ChatApp`, logs the local `PeerId` to the browser console via `tracing-wasm`, and wires swarm callbacks.
-- **`chat/mod.rs` (`Chat`)** — Main layout coordinating the navigation bar, sidebar, chat window, and settings panel.
-- **`chat/navigation.rs` (`Navigation`)** — Top bar with user avatar and settings menu toggle.
-- **`chat/users_panel.rs` (`UsersPanel`)** — Left sidebar to list, select, add, and remove chat contacts.
-- **`chat/window.rs` & `chat/messages.rs`** — Active conversation view and message composer.
-- **`chat/settings_menu.rs` (`SettingsMenu`)** — Displays the local `PeerId` (with browser clipboard copy) and an input field to dial a peer by `PeerId` or add a bootstrap peer by `Multiaddr`.
+Run local dev server from `crates/chat-web`:
+```sh
+cd crates/chat-web
+RUSTFLAGS='--cfg getrandom_backend="wasm_js"' trunk serve index-gpui.html
+```
+
+Build static release bundle:
+```sh
+cd crates/chat-web
+RUSTFLAGS='--cfg getrandom_backend="wasm_js"' trunk build --release index-gpui.html
+```
+
+*(You can also build `streuen-chat-gui` directly for `wasm32-unknown-unknown` with `RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo build --target wasm32-unknown-unknown -p streuen-chat-gui`.)*
+
+## Architecture
+
+- **`src/app.rs` & `src/chat/` (`yew-ui`)** — DOM-based Yew components wired to `streuen-chat` and `streuen-call-ui`'s `YewCallWindowBackend` / `YewCallWindow`.
+- **`src/gpui_app.rs` (`gpui-ui`)** — Boots `streuen_chat_gui::web::run_web_app()` using `gpui_platform::single_threaded_web()`, bundling the SIL-OFL Inter UI font (`crates/chat-gui/assets/Inter-Regular.ttf`) and browser `localStorage` theme persistence.
 
 ## Browser Networking Notes
 
