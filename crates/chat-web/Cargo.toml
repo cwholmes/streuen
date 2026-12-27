@@ -11,14 +11,14 @@ yew-ui = [
     "dep:futures",
     "dep:futures-channel",
     "dep:futures-timer",
-    "dep:js-sys",
     "dep:streuen-chat",
     "dep:streuen-storage",
     "dep:tracing",
-    "dep:wasm-bindgen",
+    "dep:tracing-wasm",
     "dep:wasm-bindgen-futures",
     "dep:web-sys",
     "dep:yew",
+    "streuen-chat/web-media",
     "streuen-call-ui/yew",
 ]
 # GPU-accelerated GPUI WebAssembly UI (WebGPU / WebGL2 canvas via `streuen-chat-gui`)
@@ -34,14 +34,12 @@ futures = { workspace = true, optional = true }
 futures-channel = { workspace = true, optional = true }
 futures-timer = { workspace = true, optional = true }
 getrandom = { workspace = true, features = ["wasm_js"] }
-js-sys = { workspace = true, optional = true }
 streuen-call-ui = { workspace = true }
 streuen-chat = { workspace = true, optional = true }
 streuen-chat-gui = { workspace = true, optional = true }
 streuen-storage = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
-tracing-wasm = { workspace = true }
-wasm-bindgen = { workspace = true, optional = true }
+tracing-wasm = { workspace = true, optional = true }
 wasm-bindgen-futures = { workspace = true, optional = true }
 yew = { workspace = true, features = ["csr"], optional = true }
 
@@ -49,28 +47,11 @@ yew = { workspace = true, features = ["csr"], optional = true }
 workspace = true
 optional = true
 features = [
-    "AudioBuffer",
-    "AudioBufferSourceNode",
     "AudioContext",
-    "AudioDestinationNode",
-    "AudioNode",
-    "AudioParam",
-    "CanvasRenderingContext2d",
     "Clipboard",
-    "GainNode",
     "HtmlCanvasElement",
-    "HtmlFormElement",
     "HtmlInputElement",
     "HtmlSelectElement",
-    "HtmlTextAreaElement",
-    "HtmlVideoElement",
-    "ImageData",
-    "MediaDeviceInfo",
-    "MediaDeviceKind",
-    "MediaDevices",
-    "MediaStream",
-    "MediaStreamConstraints",
-    "MediaStreamTrack",
     "Navigator",
     "Window",
 ]

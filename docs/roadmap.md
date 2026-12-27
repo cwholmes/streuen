@@ -1,73 +1,52 @@
 # Roadmap & Implementation Status
 
-This document tracks what is currently implemented in Streuen and outlines the planned milestones toward a fully decentralized, Discord-like peer-to-peer chat application.
+- **Scope:** Completed milestones vs. remaining work. For evaluated protocol/codec upgrades and trade-offs, see [`future-improvements.md`](./future-improvements.md).
+- **Related docs:** [Index](./README.md) · [Architecture](./architecture.md) · [Future Improvements](./future-improvements.md)
 
 ---
 
-## Current Status Snapshot
+## Completed Milestones
 
-### What Works Today
+### Phase 1 — Core P2P Messaging & Pluggable Networking
+- [x] Real `ToChat` / `ToApp` command and event channels with non-blocking drain (`ChatApp::drain_events`).
+- [x] Pluggable `NetworkBackend` / `NetworkHandle` trait (`crates/chat/src/network/`) with zero `libp2p` leakage into storage or frontends.
+- [x] Default `Libp2pBackend` across native (QUIC, TCP+Noise+Yamux, DNS, mDNS, UPnP, AutoNAT, Relay, DCUtR) and `wasm32` (WebRTC, WebSocket+Noise+Yamux, AutoNAT, Relay, DCUtR).
+- [x] Swarm connection limits (`48` total, `2` per peer), deduplicated dialing, single Kademlia bootstrap, and `30s` idle pruning.
 
-- **Workspace & Cross-Platform Setup:** Rust `1.88.0` (Edition `2024`) workspace compiling `streuen-chat` for both native (`tokio`) and browser (`wasm32-unknown-unknown`) targets.
-- **libp2p Swarm Scaffolding (`crates/chat`):**
-  - Ephemeral Ed25519 identity generation (`Keypair` -> `PeerId`).
-  - Native transports (TCP + Noise + Yamux, QUIC, DNS, Circuit Relay client) and WASM transports (WebRTC, WebSocket + Noise + Yamux, Circuit Relay client).
-  - Behaviours wired up: `identify`, `kad` (Kademlia DHT), `gossipsub`, `request_response` (CBOR), `relay_client`, `dcutr`, `autonat`, plus native-only `mdns` and `upnp`.
-  - Command dispatch channel (`ChatApp::chat_dispatch(ToChat)`) bridged via `InnerChatBehavior` for `ListenOn`, `AddBoostrapPeer`, and `Connect`.
-- **Terminal Client (`crates/chat-cli`):**
-  - Async Ratatui TUI with 30 FPS tick loop and file-based `tracing` logging (`streuen_chat.log`).
-  - Automatic startup bootstrapping against libp2p bootstrap nodes and QUIC/TCP listening.
-  - Tabbed navigation (`Home`, `Chats`, `Settings`, `Help`) with `Shift+Left` / `Shift+Right`.
-  - Settings screen showing local `PeerId` with clipboard copy support and a "Dial Peer" modal layout.
-- **Web Client (`crates/chat-web`):**
-  - Yew CSR frontend with Discord-inspired dark layout (`Navigation`, `UsersPanel`, `ChatWindow`, `ChatMessages`, `SettingsMenu`).
-  - Local `PeerId` display + clipboard copy, plus form input to dispatch `AddBoostrapPeer` (`Multiaddr`) or `Connect` (`PeerId`) to the libp2p swarm.
-  - Local in-memory UI preview for adding/selecting users and posting messages in the chat window.
+### Phase 2 — Storage, Identity Chain & Hybrid PQ E2EE
+- [x] `streuen-storage` library crate with backend-agnostic `PeerId`, `SigningKeypair`, `MemoryStorage`, and atomic `0600` `FileStorage`.
+- [x] Two-tier identity (`UserId` + per-device `PeerId`) with hybrid-signed append-only `IdentityChain` (`Genesis`, `AuthorizeDevice`, `RevokeDevice`, `merge`).
+- [x] Hybrid Post-Quantum E2EE: X25519 + ML-KEM-1024 key wrapping, Ed25519 + ML-DSA-65 signatures, AES-256-GCM per-message/per-packet encryption with AAD, and Argon2id + AES-256-GCM at-rest encryption (`STREUEN_PASSPHRASE`).
+- [x] Signed Merkle DAG `ConversationLog` with automatic head-hash sync (`SyncHeads` / `RequestBlocks`) and deterministic topological ordering.
+- [x] Private `AccountStateLog` CRDT (contacts, channels, display name, mute/read flags) and encrypted blind `MailboxStore`.
 
-### Known Gaps / Work in Progress
+### Phase 3 — Discovery, Multi-Device & Channels
+- [x] Shareable `ContactTicket` (`streuen://contact/...`) and 5-minute `PairingTicket` (`streuen://pair/...`) with full account & key transfer.
+- [x] Private daily-rotating Rendezvous namespaces and Kademlia provider keys.
+- [x] Unified decentralized Text (`#`), Voice (`🔊`), and Video (`📹`) channels with signed `InviteMember` blocks and automatic sibling self-sync.
 
-- **Sending & Receiving Messages Over the Network:** `ToChat::SendMessage` currently logs to `tracing::debug!` without transmitting over libp2p; incoming swarm events are not yet emitted to UI frontends via `ToApp` / `AppCallback` (`ToApp` currently contains only a placeholder variant `ToApp::X`).
-- **UI Wiring:** `chat-cli`'s `Chats` view shows placeholder users (`Alice`, `Bob`, `Carol`) and static text, and its "Dial Peer" popup does not yet accept text input. `chat-web`'s `ChatWindow` stores messages locally in component state without dispatching them to `ChatApp`.
-- **Persistence & Storage:** `crates/storage` is currently an empty placeholder binary crate. Identities (`Keypair`) are regenerated on every app launch rather than persisted.
-- **Browser Bootstrapping:** `chat-web` does not yet connect to default WebSocket/WebRTC bootstrap peers on startup.
+### Phase 4 — Real-Time Voice/Video Calls & Multi-Platform Clients
+- [x] Persistent binary media streams (`/streuen/media-audio/0.1.0`, `/streuen/media-video/0.1.0`) with independent Audio/Video event loops, `MediaKeyCache`, and bounded drop-oldest queues.
+- [x] Topology-aware, zero-decryption peer-relayed E2EE call forwarding (`MediaRelayRouter`) with O(1) dedup and stale-video dropping.
+- [x] 20 ms `cpal` audio capture/playback, DSP (gain, HPF, echo ducking, AGC, VAD), RFC 3550 adaptive jitter buffer (40–160 ms + PLC), and macOS AVFoundation HD camera capture + off-thread JPEG encode/decode.
+- [x] Shared pop-out call window library (`streuen-call-ui`) across GPUI native, GPUI WASM overlay, CLI lazy GPUI host, and Yew WASM modal.
+- [x] Four client targets: native desktop `chat-gui` (with customizable Light/Dark + accent/surface themes), terminal `chat-cli`, and `chat-web` (both Yew DOM and GPUI WebGPU/WebGL2 WASM).
 
 ---
 
-## Planned Milestones
+## Remaining Work
 
-### Phase 1: Core Direct Peer-to-Peer Messaging
-- [ ] Replace placeholder `ToApp` enum with real application events (peer connected/disconnected, peer discovered, message received, sync status).
-- [ ] Wire `run_swarm_loop` events back to registered `AppCallback` handlers (resolving thread/async bridging cleanly for both native and WASM).
-- [ ] Implement direct peer-to-peer message transmission and acknowledgments over libp2p.
-- [ ] Connect `chat-cli` and `chat-web` UIs (contact list, dialing peers, sending/rendering messages) to live `ChatApp` state.
+### Storage & Browser Persistence
+- [ ] IndexedDB `StorageBackend` for `wasm32` so browser sessions persist identity, contacts, channels, and history across reloads.
+- [ ] Incremental storage engine (e.g., SQLite / Redb) and content-addressed file/image attachment chunking.
 
-### Phase 2: Hash-Linked Message Storage & History Sync (`crates/storage`)
-- [ ] Convert `crates/storage` into a library crate supporting both native disk storage and browser persistence (e.g., IndexedDB for WASM).
-- [ ] Implement the two-tier identity model (Root `UserId`, per-device Ed25519 `Keypair`/`PeerId`, and signed Identity Chain) and persist it locally.
-- [ ] Implement the append-only, hash-linked message block structure (content hash/CID, parent hash links, logical clock, device signature).
-- [ ] Implement signature, Identity Chain, and hash-chain verification on every received block.
-- [ ] Build the P2P history synchronization protocol so peers exchange conversation head hashes on connect and fetch missing blocks automatically.
+### Connectivity & Deployment
+- [ ] Default WebRTC/WebSocket bootstrap & relay configuration for browser clients on startup.
+- [ ] Automated static IPFS build & publish workflow for `chat-web` (`yew-ui` and `gpui-ui`).
+- [ ] Opt-in Circuit Relay v2 server mode for publicly reachable nodes.
 
-### Phase 3: Multi-Device Support & Improved Peer Discovery
-- [ ] Implement QR-code / Invite Link **Contact Tickets** (encoding `UserId`, address/relay hints, and one-time invite secret) for fast initial pairing.
-- [ ] Implement **Private Rotating Rendezvous Topics** (via libp2p `rendezvous` / Kademlia provider records) for privacy-preserving ongoing peer discovery.
-- [ ] Build **Device Pairing** ("Link New Device" QR flow) to authorize a phone or secondary computer onto a user's Identity Chain and bootstrap its local logs.
-- [ ] Implement private **Self-Sync** across a user's own devices, including an encrypted **Account State** CRDT log (contacts, joined channels, mute settings, read markers).
-- [ ] Add optional **Encrypted Blind Mailboxes** (store-and-forward relays) for offline 1-to-1 delivery when all of a recipient's devices are offline.
-
-### Phase 4: Group Channels & Discord-Like Communities
-- [ ] Support multi-participant conversations ("servers" / "channels") backed by per-channel Merkle DAGs replicated across channel members.
-- [ ] Use Gossipsub topics (scoped per channel) for real-time broadcast of new signed message blocks.
-- [ ] Add membership, invitation, and permission events directly into each channel's hash-linked log so channel state itself is verifiable and decentralized.
-- [ ] Support optional decentralized human-readable handles (e.g., DNS TXT records or community-scoped petnames).
-
-### Phase 5: Security, Privacy & Encryption
-- [ ] Add end-to-end encryption (E2EE) for direct messages and group channels so payloads remain private even if relayed or stored across untrusted nodes.
-- [ ] Add device revocation with automatic key rotation when a linked device is lost or removed.
-- [ ] Add key verification / safety numbers / out-of-band peer verification UX.
-- [ ] Support encrypted local storage for private keys and message logs at rest.
-
-### Phase 6: Polish & Decentralized Deployment
-- [ ] Configure WebRTC/WebSocket bootstrap & relay infrastructure for reliable browser-to-browser, mobile, and CLI connectivity.
-- [ ] Package and publish `chat-web` build artifacts directly to IPFS.
-- [ ] Add rich chat features: typing/presence indicators, message edits/deletions (represented as new signed blocks), replies, and content-addressed file/image sharing (IPFS/CIDs).
+### Rich Chat, Media & Security UX
+- [ ] Safety-number / QR key verification UI for out-of-band contact verification.
+- [ ] Unread message badges, desktop notifications, message edit/reaction UI actions, and Push-to-Talk.
+- [ ] Native Linux (V4L2/PipeWire) and Windows (MediaFoundation) camera capture + browser `getUserMedia` capture.
+- [ ] Upgraded codecs & transport: Opus audio, inter-frame video (H.264/VP8/AV1), WebRTC APM / RNNoise, and dynamic peer SFU / QUIC datagrams (see [`future-improvements.md`](./future-improvements.md)).

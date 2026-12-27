@@ -7,6 +7,7 @@
 
 pub(crate) mod behaviour;
 pub(crate) mod media_stream;
+mod waker_queue;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -182,11 +183,6 @@ fn strip_p2p(addr: &Multiaddr) -> Multiaddr {
     out
 }
 
-#[cfg(test)]
-pub(crate) fn strip_p2p_for_test(addr: &Multiaddr) -> Multiaddr {
-    strip_p2p(addr)
-}
-
 /// Extract the target `Libp2pPeerId` from the trailing `/p2p/<peer_id>` component of a multiaddr, if present.
 fn trailing_peer_id(addr: &Multiaddr) -> Option<Libp2pPeerId> {
     match addr.iter().last() {
@@ -281,10 +277,10 @@ async fn run_swarm_loop(
                 num_established,
                 ..
             } => {
-                if num_established == 0 {
-                    if let Ok(app_peer) = from_libp2p_peer_id(peer_id) {
-                        emit(&event_tx, TransportEvent::PeerDisconnected(app_peer));
-                    }
+                if num_established == 0
+                    && let Ok(app_peer) = from_libp2p_peer_id(peer_id)
+                {
+                    emit(&event_tx, TransportEvent::PeerDisconnected(app_peer));
                 }
             }
             SwarmEvent::Behaviour(behavior_event) => match behavior_event {
@@ -520,10 +516,10 @@ fn build_swarm(
 
     let builder = SwarmBuilder::with_existing_identity(keypair)
         .with_wasm_bindgen()
-        .with_other_transport(|key| webrtc_websys::Transport::new(webrtc_websys::Config::new(&key)))
+        .with_other_transport(|key| webrtc_websys::Transport::new(webrtc_websys::Config::new(key)))
         .expect("webrtc transport setup is infallible")
         .with_other_transport(|key| {
-            let noise_cfg = noise::Config::new(&key).expect("noise config");
+            let noise_cfg = noise::Config::new(key).expect("noise config");
             websocket_websys::Transport::default()
                 .upgrade(libp2p::core::upgrade::Version::V1)
                 .authenticate(noise_cfg)
@@ -591,4 +587,94 @@ fn build_swarm(
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn_swarm_loop<F: Future<Output = ()> + Send + 'static>(future: F) {
     tokio::task::spawn(future);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::behaviour::{
+        MAX_ESTABLISHED_CONNECTIONS_PER_PEER, MAX_ESTABLISHED_CONNECTIONS_TOTAL,
+        MAX_ESTABLISHED_INCOMING_CONNECTIONS, MAX_ESTABLISHED_OUTGOING_CONNECTIONS,
+        MAX_PENDING_INCOMING_PER_SOURCE, MAX_PENDING_OUTGOING_CONNECTIONS,
+        default_connection_limits,
+    };
+    use super::*;
+
+    #[test]
+    fn strip_p2p_preserves_circuit_relay_hops() {
+        let relay = Libp2pPeerId::random();
+        let target = Libp2pPeerId::random();
+
+        let direct: Multiaddr = format!("/ip4/127.0.0.1/tcp/4001/p2p/{target}")
+            .parse()
+            .unwrap();
+        assert_eq!(strip_p2p(&direct).to_string(), "/ip4/127.0.0.1/tcp/4001");
+
+        let relayed: Multiaddr =
+            format!("/ip4/1.2.3.4/tcp/4001/p2p/{relay}/p2p-circuit/p2p/{target}")
+                .parse()
+                .unwrap();
+        assert_eq!(
+            strip_p2p(&relayed).to_string(),
+            format!("/ip4/1.2.3.4/tcp/4001/p2p/{relay}/p2p-circuit")
+        );
+
+        let plain: Multiaddr = "/ip4/127.0.0.1/udp/5000/quic-v1".parse().unwrap();
+        assert_eq!(strip_p2p(&plain), plain);
+    }
+
+    #[test]
+    fn connection_limits_defaults_are_bounded() {
+        let _limits = default_connection_limits();
+        const {
+            assert!(MAX_PENDING_INCOMING_PER_SOURCE > 0);
+            assert!(MAX_PENDING_OUTGOING_CONNECTIONS > 0);
+            assert!(MAX_ESTABLISHED_INCOMING_CONNECTIONS <= MAX_ESTABLISHED_CONNECTIONS_TOTAL);
+            assert!(MAX_ESTABLISHED_OUTGOING_CONNECTIONS <= MAX_ESTABLISHED_CONNECTIONS_TOTAL);
+            assert!(MAX_ESTABLISHED_CONNECTIONS_PER_PEER <= MAX_ESTABLISHED_CONNECTIONS_TOTAL);
+        }
+    }
+
+    #[test]
+    fn storage_identity_is_byte_compatible_with_libp2p() {
+        use std::str::FromStr;
+
+        let storage_kp = SigningKeypair::generate_ed25519();
+        let storage_proto = storage_kp.to_protobuf_encoding().unwrap();
+        let lp_kp = ::libp2p::identity::Keypair::from_protobuf_encoding(&storage_proto).unwrap();
+
+        assert_eq!(
+            storage_kp.public().encode_protobuf(),
+            lp_kp.public().encode_protobuf()
+        );
+        assert_eq!(
+            storage_kp.public().to_peer_id().to_bytes(),
+            lp_kp.public().to_peer_id().to_bytes()
+        );
+        assert_eq!(
+            storage_kp.public().to_peer_id().to_base58(),
+            lp_kp.public().to_peer_id().to_base58()
+        );
+
+        let lp_kp2 = ::libp2p::identity::Keypair::generate_ed25519();
+        let lp_proto = lp_kp2.to_protobuf_encoding().unwrap();
+        let storage_kp2 = SigningKeypair::from_protobuf_encoding(&lp_proto).unwrap();
+        assert_eq!(
+            storage_kp2.public().to_peer_id().to_base58(),
+            lp_kp2.public().to_peer_id().to_base58()
+        );
+
+        let msg = b"cross-backend ed25519 compatibility check";
+        let storage_sig = storage_kp2.sign(msg).unwrap();
+        assert!(lp_kp2.public().verify(msg, &storage_sig));
+        let lp_sig = lp_kp2.sign(msg).unwrap();
+        assert!(storage_kp2.public().verify(msg, &lp_sig));
+
+        let sp = storage_kp.public().to_peer_id();
+        let lp = lp_kp.public().to_peer_id();
+        assert_eq!(
+            serde_json::to_string(&sp).unwrap(),
+            serde_json::to_string(&lp).unwrap()
+        );
+        assert_eq!(PeerId::from_str(&lp.to_base58()).unwrap(), sp);
+    }
 }

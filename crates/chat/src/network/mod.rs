@@ -76,10 +76,10 @@ impl NetworkAddr {
         }
         if let Some((_, query)) = s.split_once('?') {
             for pair in query.split('&') {
-                if let Some(val) = pair.strip_prefix("peer=") {
-                    if let Ok(pid) = PeerId::from_str(val) {
-                        return Some(pid);
-                    }
+                if let Some(val) = pair.strip_prefix("peer=")
+                    && let Ok(pid) = PeerId::from_str(val)
+                {
+                    return Some(pid);
                 }
             }
         }
@@ -341,5 +341,43 @@ pub trait NetworkBackend: Send + 'static {
 /// Instantiate the default networking backend (`libp2p`).
 #[cfg(feature = "libp2p-backend")]
 pub fn default_network_backend() -> Box<dyn NetworkBackend> {
-    Box::new(libp2p::Libp2pBackend::default())
+    Box::new(libp2p::Libp2pBackend)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_addr_parses_multiaddr_and_uri_forms() {
+        let peer = PeerId::random();
+        let ma: NetworkAddr = format!("/ip4/127.0.0.1/tcp/4001/p2p/{peer}")
+            .parse()
+            .unwrap();
+        assert_eq!(ma.embedded_peer_id(), Some(peer));
+        assert_eq!(
+            ma.without_trailing_peer_id().as_str(),
+            "/ip4/127.0.0.1/tcp/4001"
+        );
+
+        let relay = PeerId::random();
+        let relayed: NetworkAddr =
+            format!("/ip4/1.2.3.4/tcp/4001/p2p/{relay}/p2p-circuit/p2p/{peer}")
+                .parse()
+                .unwrap();
+        assert_eq!(relayed.embedded_peer_id(), Some(peer));
+        assert_eq!(
+            relayed.without_trailing_peer_id().as_str(),
+            format!("/ip4/1.2.3.4/tcp/4001/p2p/{relay}/p2p-circuit")
+        );
+
+        let uri: NetworkAddr = format!("quic://127.0.0.1:5000?peer={peer}")
+            .parse()
+            .unwrap();
+        assert_eq!(uri.embedded_peer_id(), Some(peer));
+
+        assert!("".parse::<NetworkAddr>().is_err());
+        assert!("streuen://contact/abc".parse::<NetworkAddr>().is_err());
+        assert!("not an address".parse::<NetworkAddr>().is_err());
+    }
 }

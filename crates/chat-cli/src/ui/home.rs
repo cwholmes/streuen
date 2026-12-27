@@ -10,6 +10,15 @@ use streuen_storage::{PeerId, UserId};
 
 use crate::event::{AppEvent, EventSender};
 
+pub struct HomeSnapshot {
+    pub display_name: String,
+    pub user_id: UserId,
+    pub linked_devices: usize,
+    pub connected_peers: usize,
+    pub dm_count: usize,
+    pub channel_count: usize,
+}
+
 pub struct Home {
     display_name: String,
     user_id: UserId,
@@ -21,43 +30,25 @@ pub struct Home {
 }
 
 impl Home {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        display_name: String,
-        user_id: UserId,
-        device_peer_id: PeerId,
-        linked_devices: usize,
-        connected_peers: usize,
-        dm_count: usize,
-        channel_count: usize,
-    ) -> Self {
+    pub fn new(snap: HomeSnapshot, device_peer_id: PeerId) -> Self {
         Self {
-            display_name,
-            user_id,
+            display_name: snap.display_name,
+            user_id: snap.user_id,
             device_peer_id,
-            linked_devices,
-            connected_peers,
-            dm_count,
-            channel_count,
+            linked_devices: snap.linked_devices,
+            connected_peers: snap.connected_peers,
+            dm_count: snap.dm_count,
+            channel_count: snap.channel_count,
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn update(
-        &mut self,
-        display_name: String,
-        user_id: UserId,
-        linked_devices: usize,
-        connected_peers: usize,
-        dm_count: usize,
-        channel_count: usize,
-    ) {
-        self.display_name = display_name;
-        self.user_id = user_id;
-        self.linked_devices = linked_devices;
-        self.connected_peers = connected_peers;
-        self.dm_count = dm_count;
-        self.channel_count = channel_count;
+    pub fn update(&mut self, snap: HomeSnapshot) {
+        self.display_name = snap.display_name;
+        self.user_id = snap.user_id;
+        self.linked_devices = snap.linked_devices;
+        self.connected_peers = snap.connected_peers;
+        self.dm_count = snap.dm_count;
+        self.channel_count = snap.channel_count;
     }
 }
 

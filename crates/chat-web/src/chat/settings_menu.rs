@@ -55,16 +55,14 @@ impl Component for SettingsMenu {
     fn update(&mut self, ctx: &Context<Self>, msg: Self::Message) -> bool {
         match msg {
             SettingsMenuMsg::CopyText(text) => {
-                let clipboard = web_sys::window()
-                    .expect("global window does not exist")
-                    .navigator()
-                    .clipboard();
-                let promise = clipboard.write_text(&text);
+                let Some(window) = web_sys::window() else {
+                    return false;
+                };
+                let promise = window.navigator().clipboard().write_text(&text);
                 wasm_bindgen_futures::spawn_local(async move {
-                    let result = wasm_bindgen_futures::JsFuture::from(promise).await;
-                    match result {
-                        Ok(_) => tracing::debug!("Copied to clipboard!"),
-                        Err(_) => tracing::debug!("Failed to copy to clipboard!"),
+                    match wasm_bindgen_futures::JsFuture::from(promise).await {
+                        Ok(_) => tracing::debug!("Copied to clipboard"),
+                        Err(_) => tracing::debug!("Failed to copy to clipboard"),
                     }
                 });
                 false
@@ -111,11 +109,13 @@ impl Component for SettingsMenu {
         let peer_id_str = ctx.props().peer_id.to_base58();
         let copy_peer_id = {
             let text = peer_id_str.clone();
-            ctx.link().callback(move |_| SettingsMenuMsg::CopyText(text.clone()))
+            ctx.link()
+                .callback(move |_| SettingsMenuMsg::CopyText(text.clone()))
         };
         let copy_contact_ticket = {
             let text = ctx.props().contact_ticket.clone();
-            ctx.link().callback(move |_| SettingsMenuMsg::CopyText(text.clone()))
+            ctx.link()
+                .callback(move |_| SettingsMenuMsg::CopyText(text.clone()))
         };
         let create_pairing = ctx
             .link()
@@ -138,156 +138,83 @@ impl Component for SettingsMenu {
         let ms = ctx.props().media_settings.clone();
         let inv = &ctx.props().device_inventory;
 
-        let on_input_dev = {
+        let select_cb = |apply: fn(&mut MediaSettings, String)| {
             let ms = ms.clone();
             ctx.link().callback(move |e: Event| {
                 let mut next = ms.clone();
-                let val = e
-                    .target_dyn_into::<HtmlSelectElement>()
-                    .map(|s| s.value())
-                    .unwrap_or_default();
-                next.input_device = if val.is_empty() { None } else { Some(val) };
-                SettingsMenuMsg::UpdateMedia(next)
-            })
-        };
-        let on_output_dev = {
-            let ms = ms.clone();
-            ctx.link().callback(move |e: Event| {
-                let mut next = ms.clone();
-                let val = e
-                    .target_dyn_into::<HtmlSelectElement>()
-                    .map(|s| s.value())
-                    .unwrap_or_default();
-                next.output_device = if val.is_empty() { None } else { Some(val) };
-                SettingsMenuMsg::UpdateMedia(next)
-            })
-        };
-        let on_video_dev = {
-            let ms = ms.clone();
-            ctx.link().callback(move |e: Event| {
-                let mut next = ms.clone();
-                let val = e
-                    .target_dyn_into::<HtmlSelectElement>()
-                    .map(|s| s.value())
-                    .unwrap_or_default();
-                next.video_device = if val.is_empty() { None } else { Some(val) };
-                SettingsMenuMsg::UpdateMedia(next)
-            })
-        };
-        let on_in_vol = {
-            let ms = ms.clone();
-            ctx.link().callback(move |e: InputEvent| {
-                let mut next = ms.clone();
-                if let Some(v) = e
-                    .target_dyn_into::<HtmlInputElement>()
-                    .and_then(|i| i.value().parse::<u8>().ok())
-                {
-                    next.input_volume = v;
-                }
-                SettingsMenuMsg::UpdateMedia(next)
-            })
-        };
-        let on_out_vol = {
-            let ms = ms.clone();
-            ctx.link().callback(move |e: InputEvent| {
-                let mut next = ms.clone();
-                if let Some(v) = e
-                    .target_dyn_into::<HtmlInputElement>()
-                    .and_then(|i| i.value().parse::<u8>().ok())
-                {
-                    next.output_volume = v;
-                }
-                SettingsMenuMsg::UpdateMedia(next)
-            })
-        };
-        let on_vad_db = {
-            let ms = ms.clone();
-            ctx.link().callback(move |e: InputEvent| {
-                let mut next = ms.clone();
-                if let Some(v) = e
-                    .target_dyn_into::<HtmlInputElement>()
-                    .and_then(|i| i.value().parse::<i8>().ok())
-                {
-                    next.vad_threshold_db = v;
-                }
-                SettingsMenuMsg::UpdateMedia(next)
-            })
-        };
-        let on_sample_rate = {
-            let ms = ms.clone();
-            ctx.link().callback(move |e: Event| {
-                let mut next = ms.clone();
-                if let Some(v) = e
-                    .target_dyn_into::<HtmlSelectElement>()
-                    .and_then(|s| s.value().parse::<u32>().ok())
-                {
-                    next.sample_rate_hz = v;
-                }
-                SettingsMenuMsg::UpdateMedia(next)
-            })
-        };
-        let on_resolution = {
-            let ms = ms.clone();
-            ctx.link().callback(move |e: Event| {
-                let mut next = ms.clone();
-                let val = e
-                    .target_dyn_into::<HtmlSelectElement>()
-                    .map(|s| s.value())
-                    .unwrap_or_default();
-                next.video_resolution = match val.as_str() {
-                    "0" => VideoResolution::Low160x120,
-                    "2" => VideoResolution::Hd640x360,
-                    "3" => VideoResolution::FullHd1280x720,
-                    _ => VideoResolution::Sd320x240,
-                };
-                SettingsMenuMsg::UpdateMedia(next)
-            })
-        };
-        let on_fps = {
-            let ms = ms.clone();
-            ctx.link().callback(move |e: Event| {
-                let mut next = ms.clone();
-                if let Some(v) = e
-                    .target_dyn_into::<HtmlSelectElement>()
-                    .and_then(|s| s.value().parse::<u8>().ok())
-                {
-                    next.video_fps = v;
-                }
-                SettingsMenuMsg::UpdateMedia(next)
-            })
-        };
-        let on_bitrate = {
-            let ms = ms.clone();
-            ctx.link().callback(move |e: Event| {
-                let mut next = ms.clone();
-                if let Some(v) = e
-                    .target_dyn_into::<HtmlSelectElement>()
-                    .and_then(|s| s.value().parse::<u32>().ok())
-                {
-                    next.video_bitrate_kbps = v;
+                if let Some(sel) = e.target_dyn_into::<HtmlSelectElement>() {
+                    apply(&mut next, sel.value());
                 }
                 SettingsMenuMsg::UpdateMedia(next)
             })
         };
 
-        let make_toggle = |field: &'static str| {
+        let range_cb = |apply: fn(&mut MediaSettings, String)| {
             let ms = ms.clone();
-            ctx.link().callback(move |_: Event| {
+            ctx.link().callback(move |e: InputEvent| {
                 let mut next = ms.clone();
-                match field {
-                    "input_muted" => next.input_muted = !next.input_muted,
-                    "output_deafened" => next.output_deafened = !next.output_deafened,
-                    "noise_suppression" => next.noise_suppression = !next.noise_suppression,
-                    "echo_cancellation" => next.echo_cancellation = !next.echo_cancellation,
-                    "auto_gain_control" => next.auto_gain_control = !next.auto_gain_control,
-                    "vad" => next.voice_activity_detection = !next.voice_activity_detection,
-                    "cam_join" => next.camera_enabled_on_join = !next.camera_enabled_on_join,
-                    "mirror" => next.video_mirror = !next.video_mirror,
-                    _ => {}
+                if let Some(inp) = e.target_dyn_into::<HtmlInputElement>() {
+                    apply(&mut next, inp.value());
                 }
                 SettingsMenuMsg::UpdateMedia(next)
             })
         };
+
+        let toggle_cb = |apply: fn(&mut MediaSettings)| {
+            let ms = ms.clone();
+            ctx.link().callback(move |_: Event| {
+                let mut next = ms.clone();
+                apply(&mut next);
+                SettingsMenuMsg::UpdateMedia(next)
+            })
+        };
+
+        let on_input_dev = select_cb(|n, val| {
+            n.input_device = (!val.is_empty()).then_some(val);
+        });
+        let on_output_dev = select_cb(|n, val| {
+            n.output_device = (!val.is_empty()).then_some(val);
+        });
+        let on_video_dev = select_cb(|n, val| {
+            n.video_device = (!val.is_empty()).then_some(val);
+        });
+        let on_in_vol = range_cb(|n, val| {
+            if let Ok(v) = val.parse::<u8>() {
+                n.input_volume = v;
+            }
+        });
+        let on_out_vol = range_cb(|n, val| {
+            if let Ok(v) = val.parse::<u8>() {
+                n.output_volume = v;
+            }
+        });
+        let on_vad_db = range_cb(|n, val| {
+            if let Ok(v) = val.parse::<i8>() {
+                n.vad_threshold_db = v;
+            }
+        });
+        let on_sample_rate = select_cb(|n, val| {
+            if let Ok(v) = val.parse::<u32>() {
+                n.sample_rate_hz = v;
+            }
+        });
+        let on_resolution = select_cb(|n, val| {
+            if let Ok(idx) = val.parse::<usize>()
+                && let Some(&res) = VideoResolution::ALL.get(idx)
+            {
+                n.video_resolution = res;
+            }
+        });
+        let on_fps = select_cb(|n, val| {
+            if let Ok(v) = val.parse::<u8>() {
+                n.video_fps = v;
+            }
+        });
+        let on_bitrate = select_cb(|n, val| {
+            if let Ok(v) = val.parse::<u32>() {
+                n.video_bitrate_kbps = v;
+            }
+        });
 
         html! {
             <div class="streuen-chat-settings-window" style="overflow-y: auto; padding-bottom: 1.5rem;">
@@ -303,6 +230,7 @@ impl Component for SettingsMenu {
                     <div class="streuen-settings-row">
                         <span>{ format!("Root UserId: {}", ctx.props().user_id) }</span>
                         <span>{ format!("Device PeerId: {peer_id_str}") }</span>
+                        <span>{ format!("Linked Devices: {}", ctx.props().linked_device_count) }</span>
                     </div>
                     <div class="streuen-settings-actions">
                         <button class="streuen-settings-bubble" onclick={copy_peer_id}>{ "Copy PeerId" }</button>
@@ -402,14 +330,14 @@ impl Component for SettingsMenu {
                     </div>
 
                     <div class="streuen-media-toggles">
-                        <label><input type="checkbox" checked={ms.input_muted} onchange={make_toggle("input_muted")} />{ " Start Calls Muted" }</label>
-                        <label><input type="checkbox" checked={ms.output_deafened} onchange={make_toggle("output_deafened")} />{ " Start Calls Deafened" }</label>
-                        <label><input type="checkbox" checked={ms.noise_suppression} onchange={make_toggle("noise_suppression")} />{ " Noise Suppression" }</label>
-                        <label><input type="checkbox" checked={ms.echo_cancellation} onchange={make_toggle("echo_cancellation")} />{ " Echo Cancellation" }</label>
-                        <label><input type="checkbox" checked={ms.auto_gain_control} onchange={make_toggle("auto_gain_control")} />{ " Auto Gain Control" }</label>
-                        <label><input type="checkbox" checked={ms.voice_activity_detection} onchange={make_toggle("vad")} />{ " Voice Activity Detection" }</label>
-                        <label><input type="checkbox" checked={ms.camera_enabled_on_join} onchange={make_toggle("cam_join")} />{ " Camera Enabled on Join" }</label>
-                        <label><input type="checkbox" checked={ms.video_mirror} onchange={make_toggle("mirror")} />{ " Mirror Self-Preview" }</label>
+                        <label><input type="checkbox" checked={ms.input_muted} onchange={toggle_cb(|n| n.input_muted = !n.input_muted)} />{ " Start Calls Muted" }</label>
+                        <label><input type="checkbox" checked={ms.output_deafened} onchange={toggle_cb(|n| n.output_deafened = !n.output_deafened)} />{ " Start Calls Deafened" }</label>
+                        <label><input type="checkbox" checked={ms.noise_suppression} onchange={toggle_cb(|n| n.noise_suppression = !n.noise_suppression)} />{ " Noise Suppression" }</label>
+                        <label><input type="checkbox" checked={ms.echo_cancellation} onchange={toggle_cb(|n| n.echo_cancellation = !n.echo_cancellation)} />{ " Echo Cancellation" }</label>
+                        <label><input type="checkbox" checked={ms.auto_gain_control} onchange={toggle_cb(|n| n.auto_gain_control = !n.auto_gain_control)} />{ " Auto Gain Control" }</label>
+                        <label><input type="checkbox" checked={ms.voice_activity_detection} onchange={toggle_cb(|n| n.voice_activity_detection = !n.voice_activity_detection)} />{ " Voice Activity Detection" }</label>
+                        <label><input type="checkbox" checked={ms.camera_enabled_on_join} onchange={toggle_cb(|n| n.camera_enabled_on_join = !n.camera_enabled_on_join)} />{ " Camera Enabled on Join" }</label>
+                        <label><input type="checkbox" checked={ms.video_mirror} onchange={toggle_cb(|n| n.video_mirror = !n.video_mirror)} />{ " Mirror Self-Preview" }</label>
                     </div>
                 </div>
 

@@ -1,10 +1,11 @@
+use streuen_call_ui::{format_participant_badges, yew::blit_rgb_to_canvas};
 use streuen_chat::ActiveCallSnapshot;
 use streuen_storage::{ChannelInfo, ContactRecord, ConversationId, UserId};
 use web_sys::{HtmlCanvasElement, HtmlInputElement, HtmlSelectElement};
 use yew::prelude::*;
 
+use crate::chat::CallCallbacks;
 use crate::chat::messages::{ChatMessages, Message};
-use crate::chat::web_media::render_video_frame_to_canvas;
 
 pub enum ChatWindowMsg {
     UpdateInput(String),
@@ -22,13 +23,7 @@ pub struct ChatWindowProps {
     pub messages: Vec<Message>,
     pub on_send: Callback<String>,
     pub on_invite_user: Callback<(ConversationId, String, UserId)>,
-    pub on_join_call: Callback<ConversationId>,
-    pub on_drop_call: Callback<()>,
-    pub on_toggle_mute: Callback<()>,
-    pub on_toggle_deafen: Callback<()>,
-    pub on_toggle_video: Callback<()>,
-    pub on_pop_out_call: Callback<()>,
-    pub on_dock_call: Callback<()>,
+    pub call_callbacks: CallCallbacks,
     pub call_popped_out: bool,
 }
 
@@ -53,16 +48,19 @@ impl Component for ChatWindow {
     }
 
     fn rendered(&mut self, ctx: &Context<Self>, _first_render: bool) {
+        if ctx.props().call_popped_out {
+            return;
+        }
         if let Some(call) = &ctx.props().active_call {
-            if let Some(frame) = &call.local_video_frame {
-                if let Some(canvas) = self.local_canvas_ref.cast::<HtmlCanvasElement>() {
-                    render_video_frame_to_canvas(&canvas, frame);
-                }
+            if let Some(frame) = &call.local_video_frame
+                && let Some(canvas) = self.local_canvas_ref.cast::<HtmlCanvasElement>()
+            {
+                blit_rgb_to_canvas(&canvas, frame);
             }
-            if let Some((_, frame)) = call.remote_video_frames.iter().next() {
-                if let Some(canvas) = self.remote_canvas_ref.cast::<HtmlCanvasElement>() {
-                    render_video_frame_to_canvas(&canvas, frame);
-                }
+            if let Some((_, frame)) = call.remote_video_frames.iter().next()
+                && let Some(canvas) = self.remote_canvas_ref.cast::<HtmlCanvasElement>()
+            {
+                blit_rgb_to_canvas(&canvas, frame);
             }
         }
     }
@@ -139,30 +137,13 @@ impl Component for ChatWindow {
             _ => false,
         };
 
-        let on_drop = {
-            let cb = ctx.props().on_drop_call.clone();
-            Callback::from(move |_| cb.emit(()))
-        };
-        let on_mute = {
-            let cb = ctx.props().on_toggle_mute.clone();
-            Callback::from(move |_| cb.emit(()))
-        };
-        let on_deafen = {
-            let cb = ctx.props().on_toggle_deafen.clone();
-            Callback::from(move |_| cb.emit(()))
-        };
-        let on_video = {
-            let cb = ctx.props().on_toggle_video.clone();
-            Callback::from(move |_| cb.emit(()))
-        };
-        let on_popout = {
-            let cb = ctx.props().on_pop_out_call.clone();
-            Callback::from(move |_| cb.emit(()))
-        };
-        let on_dock = {
-            let cb = ctx.props().on_dock_call.clone();
-            Callback::from(move |_| cb.emit(()))
-        };
+        let calls = &ctx.props().call_callbacks;
+        let on_drop = calls.drop.reform(|_: MouseEvent| ());
+        let on_mute = calls.toggle_mute.reform(|_: MouseEvent| ());
+        let on_deafen = calls.toggle_deafen.reform(|_: MouseEvent| ());
+        let on_video = calls.toggle_video.reform(|_: MouseEvent| ());
+        let on_popout = calls.pop_out.reform(|_: MouseEvent| ());
+        let on_dock = calls.dock.reform(|_: MouseEvent| ());
 
         html! {
             <div class="streuen-chat-window">
@@ -192,145 +173,130 @@ impl Component for ChatWindow {
                 </div>
 
                 {
-                    if let Some(ch) = selected_channel {
-                        if ch.kind.is_call_channel() {
-                            let cid = ch.conversation_id.clone();
-                            let join_cb = ctx.props().on_join_call.clone();
-                            let on_join = Callback::from(move |_| join_cb.emit(cid.clone()));
-                            html! {
-                                <div class="streuen-call-panel">
-                                    <div class="streuen-call-panel-row">
-                                        <strong>
-                                            { format!("{} {} Call", ch.kind.icon(), ch.kind.label()) }
-                                        </strong>
-                                        <div class="streuen-call-controls">
-                                            {
-                                                if in_this_call {
-                                                    let call = active_call.as_ref().unwrap();
-                                                    html! {
-                                                        <>
-                                                            <button type="button" class="streuen-call-btn" onclick={on_mute.clone()}>
-                                                                { if call.local_muted { "🔇 Unmute" } else { "🎙 Mute" } }
-                                                            </button>
-                                                            <button type="button" class="streuen-call-btn" onclick={on_deafen.clone()}>
-                                                                { if call.local_deafened { "🔕 Undeafen" } else { "🔊 Deafen" } }
-                                                            </button>
-                                                            {
-                                                                if ch.kind.supports_video() {
-                                                                    html! {
-                                                                        <button type="button" class="streuen-call-btn" onclick={on_video.clone()}>
-                                                                            { if call.local_video_enabled { "📹 Cam Off" } else { "📹 Cam On" } }
-                                                                        </button>
-                                                                    }
-                                                                } else {
-                                                                    html! {}
-                                                                }
-                                                            }
-                                                            {
-                                                                if ctx.props().call_popped_out {
-                                                                    html! {
-                                                                        <button type="button" class="streuen-call-btn" onclick={on_dock.clone()}>
-                                                                            { "↙ Dock" }
-                                                                        </button>
-                                                                    }
-                                                                } else {
-                                                                    html! {
-                                                                        <button type="button" class="streuen-call-btn primary" onclick={on_popout.clone()}>
-                                                                            { "↗ Pop Out" }
-                                                                        </button>
-                                                                    }
-                                                                }
-                                                            }
-                                                            <button type="button" class="streuen-call-btn danger" onclick={on_drop.clone()}>
-                                                                { "Drop Call" }
-                                                            </button>
-                                                        </>
-                                                    }
-                                                } else {
-                                                    html! {
-                                                        <button type="button" class="streuen-call-btn primary" onclick={on_join}>
-                                                            { format!("Join {} Call", ch.kind.label()) }
+                    if let Some(ch) = selected_channel && ch.kind.is_call_channel() {
+                        let cid = ch.conversation_id.clone();
+                        let join_cb = calls.join.clone();
+                        let on_join = Callback::from(move |_| join_cb.emit(cid.clone()));
+                        html! {
+                            <div class="streuen-call-panel">
+                                <div class="streuen-call-panel-row">
+                                    <strong>
+                                        { format!("{} {} Call", ch.kind.icon(), ch.kind.label()) }
+                                    </strong>
+                                    <div class="streuen-call-controls">
+                                        {
+                                            if in_this_call {
+                                                let call = active_call.as_ref().unwrap();
+                                                html! {
+                                                    <>
+                                                        <button type="button" class="streuen-call-btn" onclick={on_mute}>
+                                                            { if call.local_muted { "🔇 Unmute" } else { "🎙 Mute" } }
                                                         </button>
-                                                    }
+                                                        <button type="button" class="streuen-call-btn" onclick={on_deafen}>
+                                                            { if call.local_deafened { "🔕 Undeafen" } else { "🔊 Deafen" } }
+                                                        </button>
+                                                        {
+                                                            if ch.kind.supports_video() {
+                                                                html! {
+                                                                    <button type="button" class="streuen-call-btn" onclick={on_video}>
+                                                                        { if call.local_video_enabled { "📹 Cam On" } else { "📹 Cam Off" } }
+                                                                    </button>
+                                                                }
+                                                            } else {
+                                                                html! {}
+                                                            }
+                                                        }
+                                                        {
+                                                            if ctx.props().call_popped_out {
+                                                                html! {
+                                                                    <button type="button" class="streuen-call-btn" onclick={on_dock}>
+                                                                        { "↙ Dock" }
+                                                                    </button>
+                                                                }
+                                                            } else {
+                                                                html! {
+                                                                    <button type="button" class="streuen-call-btn primary" onclick={on_popout}>
+                                                                        { "↗ Pop Out" }
+                                                                    </button>
+                                                                }
+                                                            }
+                                                        }
+                                                        <button type="button" class="streuen-call-btn danger" onclick={on_drop}>
+                                                            { "Drop Call" }
+                                                        </button>
+                                                    </>
+                                                }
+                                            } else {
+                                                html! {
+                                                    <button type="button" class="streuen-call-btn primary" onclick={on_join}>
+                                                        { format!("Join {} Call", ch.kind.label()) }
+                                                    </button>
                                                 }
                                             }
-                                        </div>
-                                    </div>
-                                    {
-                                        if in_this_call {
-                                            let call = active_call.as_ref().unwrap();
-                                            html! {
-                                                <>
-                                                    <div class="streuen-call-participants">
-                                                        { for call.participants.iter().map(|p| {
-                                                            let badges = format!(
-                                                                "{}{}{}",
-                                                                if p.muted { " 🔇" } else { "" },
-                                                                if p.deafened { " 🔕" } else { "" },
-                                                                if p.video_enabled { " 📹" } else { "" }
-                                                            );
-                                                            html! {
-                                                                <span class={classes!("streuen-participant-chip", if p.speaking && !p.muted { Some("speaking") } else { None })}>
-                                                                    { format!("● {}{badges}", p.display_name) }
-                                                                </span>
-                                                            }
-                                                        }) }
-                                                    </div>
-                                                    {
-                                                        if ch.kind.supports_video() {
-                                                            html! {
-                                                                <div class="streuen-video-stage">
-                                                                    {
-                                                                        if call.local_video_frame.is_some() {
-                                                                            html! {
-                                                                                <div class="streuen-video-tile">
-                                                                                    <canvas ref={self.local_canvas_ref.clone()} class="streuen-video-canvas" />
-                                                                                    <span>{ "You (Preview)" }</span>
-                                                                                </div>
-                                                                            }
-                                                                        } else {
-                                                                            html! {}
-                                                                        }
-                                                                    }
-                                                                    {
-                                                                        if let Some((uid, _)) = call.remote_video_frames.iter().next() {
-                                                                            html! {
-                                                                                <div class="streuen-video-tile">
-                                                                                    <canvas ref={self.remote_canvas_ref.clone()} class="streuen-video-canvas" />
-                                                                                    <span>{ uid.short() }</span>
-                                                                                </div>
-                                                                            }
-                                                                        } else {
-                                                                            html! {}
-                                                                        }
-                                                                    }
-                                                                </div>
-                                                            }
-                                                        } else {
-                                                            html! {}
-                                                        }
-                                                    }
-                                                </>
-                                            }
-                                        } else {
-                                            html! {}
                                         }
-                                    }
-                                </div>
-                            }
-                        } else if let Some(call) = active_call {
-                            // Persistent active-call banner while viewing a text channel
-                            html! {
-                                <div class="streuen-call-panel compact">
-                                    <span>{ format!("{} In Call: {} ({} participant(s))", call.channel_kind.icon(), call.channel_name, call.participants.len()) }</span>
-                                    <div class="streuen-call-controls">
-                                        <button type="button" class="streuen-call-btn" onclick={on_mute}>{ if call.local_muted { "🔇 Unmute" } else { "🎙 Mute" } }</button>
-                                        <button type="button" class="streuen-call-btn danger" onclick={on_drop}>{ "Drop Call" }</button>
                                     </div>
                                 </div>
-                            }
-                        } else {
-                            html! {}
+                                {
+                                    if in_this_call {
+                                        let call = active_call.as_ref().unwrap();
+                                        html! {
+                                            <>
+                                                <div class="streuen-call-participants">
+                                                    { for call.participants.iter().map(|p| {
+                                                        let raw_badges = format_participant_badges(p);
+                                                        let suffix = if raw_badges.is_empty() {
+                                                            String::new()
+                                                        } else {
+                                                            format!(" {raw_badges}")
+                                                        };
+                                                        html! {
+                                                            <span class={classes!("streuen-participant-chip", (p.speaking && !p.muted).then_some("speaking"))}>
+                                                                { format!("● {}{suffix}", p.display_name) }
+                                                            </span>
+                                                        }
+                                                    }) }
+                                                </div>
+                                                {
+                                                    if ch.kind.supports_video() && !ctx.props().call_popped_out {
+                                                        html! {
+                                                            <div class="streuen-video-stage">
+                                                                {
+                                                                    if call.local_video_frame.is_some() {
+                                                                        html! {
+                                                                            <div class="streuen-video-tile">
+                                                                                <canvas ref={self.local_canvas_ref.clone()} class="streuen-video-canvas" />
+                                                                                <span>{ "You (Preview)" }</span>
+                                                                            </div>
+                                                                        }
+                                                                    } else {
+                                                                        html! {}
+                                                                    }
+                                                                }
+                                                                {
+                                                                    if let Some((uid, _)) = call.remote_video_frames.iter().next() {
+                                                                        html! {
+                                                                            <div class="streuen-video-tile">
+                                                                                <canvas ref={self.remote_canvas_ref.clone()} class="streuen-video-canvas" />
+                                                                                <span>{ uid.short() }</span>
+                                                                            </div>
+                                                                        }
+                                                                    } else {
+                                                                        html! {}
+                                                                    }
+                                                                }
+                                                            </div>
+                                                        }
+                                                    } else {
+                                                        html! {}
+                                                    }
+                                                }
+                                            </>
+                                        }
+                                    } else {
+                                        html! {}
+                                    }
+                                }
+                            </div>
                         }
                     } else {
                         html! {}

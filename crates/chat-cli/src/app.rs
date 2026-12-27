@@ -1,29 +1,29 @@
 use std::str::FromStr;
 use std::sync::Arc;
 
-use crate::{
-    config::ProjectConfig,
-    event::{AppEvent, Event, EventHandler},
-    ui::{self, ActiveTab, Handler},
-};
-
 use ratatui::DefaultTerminal;
 use streuen_call_ui::{
     BoxedStandaloneBackend, CallCommand, CallCommandSink, CallDataSource, CallWindowConfig,
     CallWindowController, CallWindowTheme, FnCommandSink, PopOutOutcome,
     StandaloneCallWindowBackend, UnsupportedCallWindowBackend,
 };
-use streuen_chat::{ContactTicket, NetworkAddr, PairingTicket, app::ToChat};
+use streuen_chat::{ChatApp, ContactTicket, NetworkAddr, PairingTicket, app::ToChat};
 use streuen_storage::{FileStorage, PeerId, StorageBackend, UserId};
 
-/// Application.
+use crate::{
+    config::ProjectConfig,
+    event::{AppEvent, Event, EventHandler},
+    ui::{self, ActiveTab, Handler},
+};
+
+/// Terminal P2P chat application controller.
 pub struct App {
     /// Is the application running?
     pub running: bool,
     /// Event handler.
     pub events: EventHandler,
     /// Core P2P Chat App.
-    pub chat_app: streuen_chat::ChatApp,
+    pub chat_app: ChatApp,
     /// UI component state.
     pub ui_state: ui::State,
     /// Popped-out call window controller backed by `streuen-call-ui`.
@@ -48,21 +48,30 @@ impl App {
         Self::with_storage_and_call_window_backend(Box::new(storage), call_window_backend)
     }
 
-    /// Constructs a new instance of [`App`] with custom storage and call window backend (useful for tests).
+    /// Constructs a new instance of [`App`] with custom storage and call window backend.
     pub fn with_storage_and_call_window_backend(
         storage: Box<dyn StorageBackend>,
         call_window_backend: impl StandaloneCallWindowBackend + 'static,
     ) -> color_eyre::Result<Self> {
-        let mut chat_app =
-            streuen_chat::ChatApp::with_storage("Me".to_string(), "CLI".to_string(), storage)?;
+        let chat_app = ChatApp::with_storage("Me".to_string(), "CLI".to_string(), storage)?;
+        Ok(Self::with_chat_app_and_call_window_backend(
+            chat_app,
+            call_window_backend,
+        ))
+    }
 
+    /// Constructs a new instance of [`App`] around a pre-built [`ChatApp`] (useful for tests with custom backends).
+    pub fn with_chat_app_and_call_window_backend(
+        mut chat_app: ChatApp,
+        call_window_backend: impl StandaloneCallWindowBackend + 'static,
+    ) -> Self {
         // Seed a default #general channel on a brand-new account so the Channels tab is immediately usable.
         if chat_app.channels().is_empty() && chat_app.contacts().is_empty() {
             let _ = chat_app.create_channel("general".to_string());
         }
 
         let ui_state = ui::State::new(&chat_app);
-        Ok(Self {
+        Self {
             running: true,
             events: EventHandler::new(),
             chat_app,
@@ -70,7 +79,7 @@ impl App {
             call_window: CallWindowController::new(BoxedStandaloneBackend::new(
                 call_window_backend,
             )),
-        })
+        }
     }
 
     /// Run the application's main loop.
@@ -113,6 +122,36 @@ impl App {
     pub fn handle_app_event(&mut self, event: AppEvent) {
         match event {
             AppEvent::Quit => self.quit(),
+            AppEvent::CopyContactTicket
+            | AppEvent::CopyDevicePeerId
+            | AppEvent::CreateAndCopyPairingTicket
+            | AppEvent::ConnectInput(_)
+            | AppEvent::SetDisplayName(_) => self.handle_identity_event(event),
+            AppEvent::AddDmContact { .. } | AppEvent::RemoveContact(_) => {
+                self.handle_contact_event(event)
+            }
+            AppEvent::CreateChannel { .. }
+            | AppEvent::LeaveChannel(_)
+            | AppEvent::InviteUserToChannel { .. }
+            | AppEvent::SendMessage { .. } => self.handle_channel_and_message_event(event),
+            AppEvent::JoinCall(_)
+            | AppEvent::DropCall
+            | AppEvent::ToggleMute
+            | AppEvent::ToggleDeafen
+            | AppEvent::ToggleVideo
+            | AppEvent::PopOutCall
+            | AppEvent::DockCallWindow
+            | AppEvent::CallWindowClosed => self.handle_call_event(event),
+            AppEvent::UpdateMediaSettings(_)
+            | AppEvent::RefreshMediaDevices
+            | AppEvent::ToggleMicTest
+            | AppEvent::TestSpeaker
+            | AppEvent::ToggleCameraTest => self.handle_media_event(event),
+        }
+    }
+
+    fn handle_identity_event(&mut self, event: AppEvent) {
+        match event {
             AppEvent::CopyContactTicket => match self.chat_app.create_contact_ticket() {
                 Ok(ticket) => match ticket.encode() {
                     Ok(encoded) => {
@@ -189,6 +228,20 @@ impl App {
                     );
                 }
             }
+            AppEvent::SetDisplayName(name) => match self.chat_app.set_display_name(name.clone()) {
+                Ok(_) => {
+                    self.ui_state.sync_from_app(&self.chat_app, &[]);
+                    self.ui_state
+                        .set_status(format!("Display name updated to \"{name}\""));
+                }
+                Err(e) => self.ui_state.set_status(format!("Name update failed: {e}")),
+            },
+            _ => unreachable!(),
+        }
+    }
+
+    fn handle_contact_event(&mut self, event: AppEvent) {
+        match event {
             AppEvent::AddDmContact { target, nickname } => {
                 let target_trimmed = target.trim();
                 let nick_trimmed = nickname.trim();
@@ -216,59 +269,23 @@ impl App {
                     let uid_str = peer_id
                         .map(|p| p.to_base58())
                         .unwrap_or_else(|| target_trimmed.to_string());
-                    match UserId::from_str(&uid_str) {
-                        Ok(uid) => {
-                            let name = if nick_trimmed.is_empty() {
-                                uid.short()
-                            } else {
-                                nick_trimmed.to_string()
-                            };
-                            match self.chat_app.add_manual_contact(
-                                uid.clone(),
-                                name.clone(),
-                                vec![addr],
-                                peer_id,
-                            ) {
-                                Ok(_) => {
-                                    self.ui_state.sync_from_app(&self.chat_app, &[]);
-                                    self.ui_state.select_dm_contact(&uid);
-                                    self.ui_state
-                                        .set_status(format!("Added @{name} & dialing address"));
-                                }
-                                Err(e) => {
-                                    self.ui_state.set_status(format!("Add contact failed: {e}"))
-                                }
-                            }
-                        }
-                        Err(e) => self.ui_state.set_status(format!("Invalid address: {e}")),
-                    }
+                    self.add_manual_contact_by_str(
+                        &uid_str,
+                        nick_trimmed,
+                        vec![addr],
+                        peer_id,
+                        "dialing address",
+                        "Invalid address",
+                    );
                 } else if let Ok(peer_id) = PeerId::from_str(target_trimmed) {
-                    match UserId::from_str(&peer_id.to_base58()) {
-                        Ok(uid) => {
-                            let name = if nick_trimmed.is_empty() {
-                                uid.short()
-                            } else {
-                                nick_trimmed.to_string()
-                            };
-                            match self.chat_app.add_manual_contact(
-                                uid.clone(),
-                                name.clone(),
-                                Vec::new(),
-                                Some(peer_id),
-                            ) {
-                                Ok(_) => {
-                                    self.ui_state.sync_from_app(&self.chat_app, &[]);
-                                    self.ui_state.select_dm_contact(&uid);
-                                    self.ui_state
-                                        .set_status(format!("Added @{name} & connecting to peer"));
-                                }
-                                Err(e) => {
-                                    self.ui_state.set_status(format!("Add contact failed: {e}"))
-                                }
-                            }
-                        }
-                        Err(e) => self.ui_state.set_status(format!("Invalid PeerId: {e}")),
-                    }
+                    self.add_manual_contact_by_str(
+                        &peer_id.to_base58(),
+                        nick_trimmed,
+                        Vec::new(),
+                        Some(peer_id),
+                        "connecting to peer",
+                        "Invalid PeerId",
+                    );
                 } else if let Ok(uid) = UserId::from_str(target_trimmed) {
                     let name = if nick_trimmed.is_empty() {
                         uid.short()
@@ -300,6 +317,45 @@ impl App {
                 }
                 Err(e) => self.ui_state.set_status(format!("Remove failed: {e}")),
             },
+            _ => unreachable!(),
+        }
+    }
+
+    fn add_manual_contact_by_str(
+        &mut self,
+        uid_str: &str,
+        nick_trimmed: &str,
+        addrs: Vec<NetworkAddr>,
+        peer_id: Option<PeerId>,
+        action_label: &str,
+        err_prefix: &str,
+    ) {
+        match UserId::from_str(uid_str) {
+            Ok(uid) => {
+                let name = if nick_trimmed.is_empty() {
+                    uid.short()
+                } else {
+                    nick_trimmed.to_string()
+                };
+                match self
+                    .chat_app
+                    .add_manual_contact(uid.clone(), name.clone(), addrs, peer_id)
+                {
+                    Ok(_) => {
+                        self.ui_state.sync_from_app(&self.chat_app, &[]);
+                        self.ui_state.select_dm_contact(&uid);
+                        self.ui_state
+                            .set_status(format!("Added @{name} & {action_label}"));
+                    }
+                    Err(e) => self.ui_state.set_status(format!("Add contact failed: {e}")),
+                }
+            }
+            Err(e) => self.ui_state.set_status(format!("{err_prefix}: {e}")),
+        }
+    }
+
+    fn handle_channel_and_message_event(&mut self, event: AppEvent) {
+        match event {
             AppEvent::CreateChannel { name, kind } => {
                 match self.chat_app.create_channel_with_kind(name.clone(), kind) {
                     Ok((conv_id, _)) => {
@@ -327,6 +383,51 @@ impl App {
                     .ui_state
                     .set_status(format!("Leave channel failed: {e}")),
             },
+            AppEvent::InviteUserToChannel {
+                conversation_id,
+                channel_name,
+                invitee_user_id,
+                invitee_nickname,
+            } => {
+                let online = self.chat_app.is_user_online(&invitee_user_id);
+                match self.chat_app.invite_user_to_channel(
+                    conversation_id,
+                    channel_name.clone(),
+                    invitee_user_id,
+                ) {
+                    Ok(_) => {
+                        self.ui_state.sync_from_app(&self.chat_app, &[]);
+                        let delivery = if online {
+                            "invite sent over P2P"
+                        } else {
+                            "recorded in DAG; will sync when online"
+                        };
+                        self.ui_state.set_status(format!(
+                            "Invited @{invitee_nickname} to #{channel_name} ({delivery})"
+                        ));
+                    }
+                    Err(e) => self.ui_state.set_status(format!("Invite failed: {e}")),
+                }
+            }
+            AppEvent::SendMessage {
+                conversation_id,
+                text,
+                recipient_user,
+            } => {
+                match self
+                    .chat_app
+                    .send_text_message(conversation_id, text, recipient_user)
+                {
+                    Ok(_) => self.ui_state.sync_from_app(&self.chat_app, &[]),
+                    Err(e) => self.ui_state.set_status(format!("Send failed: {e}")),
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn handle_call_event(&mut self, event: AppEvent) {
+        match event {
             AppEvent::JoinCall(conv_id) => match self.chat_app.join_call(conv_id) {
                 Ok(snap) => {
                     self.ui_state.sync_from_app(&self.chat_app, &[]);
@@ -410,10 +511,7 @@ impl App {
                     };
                     let _ = tx.send(ev);
                 }));
-                match self
-                    .call_window
-                    .pop_out((), config, data_source, commands)
-                {
+                match self.call_window.pop_out((), config, data_source, commands) {
                     Ok(PopOutOutcome::Opened) => {
                         self.ui_state.set_call_window_open(true);
                         self.ui_state
@@ -448,6 +546,12 @@ impl App {
                     );
                 }
             }
+            _ => unreachable!(),
+        }
+    }
+
+    fn handle_media_event(&mut self, event: AppEvent) {
+        match event {
             AppEvent::UpdateMediaSettings(settings) => {
                 match self.chat_app.update_media_settings(settings) {
                     Ok(_) => {
@@ -491,7 +595,8 @@ impl App {
                 if self.chat_app.camera_test_status().0 {
                     self.chat_app.stop_camera_test();
                     self.ui_state.sync_from_app(&self.chat_app, &[]);
-                    self.ui_state.set_status("Stopped camera preview".to_string());
+                    self.ui_state
+                        .set_status("Stopped camera preview".to_string());
                 } else {
                     self.chat_app.start_camera_test();
                     self.ui_state.sync_from_app(&self.chat_app, &[]);
@@ -499,55 +604,7 @@ impl App {
                     self.ui_state.set_status(label);
                 }
             }
-            AppEvent::InviteUserToChannel {
-                conversation_id,
-                channel_name,
-                invitee_user_id,
-                invitee_nickname,
-            } => {
-                let online = self.chat_app.is_user_online(&invitee_user_id);
-                match self.chat_app.invite_user_to_channel(
-                    conversation_id,
-                    channel_name.clone(),
-                    invitee_user_id,
-                ) {
-                    Ok(_) => {
-                        self.ui_state.sync_from_app(&self.chat_app, &[]);
-                        let delivery = if online {
-                            "invite sent over P2P"
-                        } else {
-                            "recorded in DAG; will sync when online"
-                        };
-                        self.ui_state.set_status(format!(
-                            "Invited @{invitee_nickname} to #{channel_name} ({delivery})"
-                        ));
-                    }
-                    Err(e) => self.ui_state.set_status(format!("Invite failed: {e}")),
-                }
-            }
-            AppEvent::SetDisplayName(name) => match self.chat_app.set_display_name(name.clone()) {
-                Ok(_) => {
-                    self.ui_state.sync_from_app(&self.chat_app, &[]);
-                    self.ui_state
-                        .set_status(format!("Display name updated to \"{name}\""));
-                }
-                Err(e) => self.ui_state.set_status(format!("Name update failed: {e}")),
-            },
-            AppEvent::SendMessage {
-                conversation_id,
-                text,
-                recipient_user,
-            } => {
-                match self
-                    .chat_app
-                    .send_text_message(conversation_id, text, recipient_user)
-                {
-                    Ok(_) => {
-                        self.ui_state.sync_from_app(&self.chat_app, &[]);
-                    }
-                    Err(e) => self.ui_state.set_status(format!("Send failed: {e}")),
-                }
-            }
+            _ => unreachable!(),
         }
     }
 
@@ -555,71 +612,5 @@ impl App {
     pub fn quit(&mut self) {
         self.call_window.dock();
         self.running = false;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::atomic::Ordering;
-
-    use streuen_call_ui::{CallCommand, MockCallWindowBackend};
-    use streuen_storage::{ChannelKind, MemoryStorage};
-
-    use super::*;
-
-    #[tokio::test]
-    async fn cli_pop_out_opens_window_serves_video_and_routes_commands() {
-        let (backend, mock_state) = MockCallWindowBackend::new();
-        let mut app = App::with_storage_and_call_window_backend(
-            Box::new(MemoryStorage::new()),
-            backend,
-        )
-        .unwrap();
-
-        // Pop out without an active call does not open a window.
-        app.handle_app_event(AppEvent::PopOutCall);
-        assert!(!app.call_window.is_open());
-        assert_eq!(mock_state.open_count.load(Ordering::SeqCst), 0);
-
-        // Create & join a video channel, push a video frame, then pop out!
-        let (video_id, _) = app
-            .chat_app
-            .create_channel_with_kind("standup".into(), ChannelKind::Video)
-            .unwrap();
-        app.handle_app_event(AppEvent::JoinCall(video_id));
-        let frame = streuen_chat::media::generate_test_pattern_frame(32, 24, 1, 50, false);
-        app.chat_app.push_external_video_frame(frame.clone());
-
-        app.handle_app_event(AppEvent::PopOutCall);
-        assert!(app.call_window.is_open());
-        assert_eq!(mock_state.open_count.load(Ordering::SeqCst), 1);
-
-        // Video frame is visible through the popped-out call window's CallDataSource.
-        let ds = mock_state.last_data_source.lock().unwrap().clone().unwrap();
-        assert_eq!(ds.local_video_frame(), Some(frame));
-
-        // Pressing PopOutCall again focuses the existing window rather than spawning a second one.
-        app.handle_app_event(AppEvent::PopOutCall);
-        assert_eq!(mock_state.open_count.load(Ordering::SeqCst), 1);
-        assert_eq!(mock_state.focus_count.load(Ordering::SeqCst), 1);
-
-        // Commands emitted by the call window arrive on the CLI event loop.
-        mock_state.emit_command(CallCommand::ToggleMute);
-        match app.events.next().await.unwrap() {
-            Event::App(AppEvent::ToggleMute) => {}
-            other => panic!("expected AppEvent::ToggleMute, got {other:?}"),
-        }
-
-        // Docking closes the window while keeping the call active.
-        app.handle_app_event(AppEvent::DockCallWindow);
-        assert!(!app.call_window.is_open());
-        assert!(app.chat_app.active_call_light().is_some());
-
-        // Re-pop out, then DropCall closes the popped-out window automatically.
-        app.handle_app_event(AppEvent::PopOutCall);
-        assert!(app.call_window.is_open());
-        app.handle_app_event(AppEvent::DropCall);
-        assert!(!app.call_window.is_open());
-        assert!(app.chat_app.active_call_light().is_none());
     }
 }

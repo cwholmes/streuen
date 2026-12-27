@@ -60,7 +60,7 @@ impl Widget for &Help {
             shortcut("Esc or Tab", "Return focus to sidebar (Normal mode)"),
             Line::from(""),
             section_header("Settings & Audio/Video Devices [4]"),
-            shortcut("Tab or ← / →", "Switch between Identity & Audio/Video Devices"),
+            shortcut("Tab (or → Identity)", "Switch between Identity & Audio/Video Devices"),
             shortcut("j/k + Enter/←/→", "Select & adjust Mic, Speaker, Camera, Volume, VAD"),
             shortcut("t / s / p / r", "Mic+Loopback Test / Speaker Chime / Camera Preview / Refresh"),
         ];

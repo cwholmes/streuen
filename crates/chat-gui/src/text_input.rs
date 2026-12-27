@@ -448,7 +448,7 @@ impl EntityInputHandler for TextInput {
         self.selected_range = new_selected_range_utf16
             .as_ref()
             .map(|r| self.range_from_utf16(r))
-            .map(|new_range| (new_range.start + range.start)..(new_range.end + range.end))
+            .map(|new_range| (new_range.start + range.start)..(new_range.end + range.start))
             .unwrap_or_else(|| (range.start + new_text.len())..(range.start + new_text.len()));
         cx.notify();
     }

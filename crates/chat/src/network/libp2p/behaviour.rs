@@ -1,8 +1,6 @@
 #![allow(unreachable_code)]
 
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll};
 
 use futures_channel::mpsc::UnboundedSender;
 use libp2p::{
@@ -19,7 +17,8 @@ use libp2p::{
 #[cfg(not(target_arch = "wasm32"))]
 use libp2p::{mdns, upnp};
 
-use crate::network::libp2p::media_stream::{MediaStreamBehaviour, MediaStreamOpener};
+use super::media_stream::{MediaStreamBehaviour, MediaStreamOpener};
+use super::waker_queue::WakerQueue;
 use crate::network::{MediaStreamLifecycle, TransportCommand};
 use crate::protocol::{SyncRequest, SyncResponse};
 
@@ -87,14 +86,12 @@ impl ChatBehaviour {
         );
 
         let kad = kad::Behaviour::new(local_peer_id, kad::store::MemoryStore::new(local_peer_id));
-
         let rendezvous = rendezvous::client::Behaviour::new(keypair.clone());
 
         let mut gossipsub = gossipsub::Behaviour::new(
             gossipsub::MessageAuthenticity::Signed(keypair.clone()),
             gossipsub::Config::default(),
         )?;
-
         let streuen_topic = gossipsub::IdentTopic::new("streuen-topic-123");
         let _ = gossipsub.subscribe(&streuen_topic)?;
 
@@ -102,9 +99,7 @@ impl ChatBehaviour {
             "streuen/chat/0.1.0".to_string(),
             keypair.public(),
         ));
-
         let dcutr = dcutr::Behaviour::new(local_peer_id);
-
         let autonat = autonat::Behaviour::new(local_peer_id, autonat::Config::default());
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -145,8 +140,7 @@ impl ChatBehaviour {
 /// Custom `NetworkBehaviour` waking the libp2p swarm whenever a [`TransportCommand`] is enqueued.
 #[derive(Clone, Default)]
 pub struct TransportCommandBridge {
-    queue: Arc<Mutex<VecDeque<TransportCommand>>>,
-    waker: Arc<Mutex<Option<Waker>>>,
+    queue: WakerQueue<TransportCommand>,
 }
 
 impl TransportCommandBridge {
@@ -155,11 +149,7 @@ impl TransportCommandBridge {
     }
 
     pub fn send(&self, cmd: TransportCommand) {
-        self.queue.lock().unwrap().push_back(cmd);
-        let waker = self.waker.lock().unwrap().take();
-        if let Some(waker) = waker {
-            waker.wake();
-        }
+        self.queue.push(cmd);
     }
 }
 
@@ -202,11 +192,6 @@ impl NetworkBehaviour for TransportCommandBridge {
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<ToSwarm<Self::ToSwarm, THandlerInEvent<Self>>> {
-        let mut queue = self.queue.lock().unwrap();
-        if let Some(cmd) = queue.pop_front() {
-            return Poll::Ready(ToSwarm::GenerateEvent(cmd));
-        }
-        *self.waker.lock().unwrap() = Some(cx.waker().clone());
-        Poll::Pending
+        self.queue.poll_pop(cx).map(ToSwarm::GenerateEvent)
     }
 }

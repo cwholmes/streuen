@@ -8,6 +8,8 @@
 //! - [`GpuiOverlayBackend`] (native & `wasm32`): hosts [`GpuiCallWindowView`] inside a floating
 //!   in-window overlay slot for single-window environments such as `gpui_platform_web` on WASM.
 
+mod chrome;
+mod stage;
 pub mod video;
 pub mod view;
 
@@ -31,8 +33,10 @@ use crate::{
     CallWindowHandle, CallWindowTheme,
 };
 
-pub use video::video_frame_to_render_image;
+pub use video::{GpuiVideoTextureCache, video_frame_to_render_image};
 pub use view::GpuiCallWindowView;
+
+use view::GpuiCallWindowInit;
 
 actions!(
     streuen_call_window,
@@ -131,9 +135,7 @@ impl GpuiOverlayBackend {
     /// Return the currently active overlay [`GpuiCallWindowView`] entity if open.
     pub fn active_view(&self) -> Option<Entity<GpuiCallWindowView>> {
         let (is_open, entity) = self.active_entity.as_ref()?;
-        is_open
-            .load(Ordering::SeqCst)
-            .then(|| entity.clone())
+        is_open.load(Ordering::SeqCst).then(|| entity.clone())
     }
 
     /// Clear any closed overlay reference.
@@ -164,13 +166,15 @@ impl CallWindowBackend for GpuiOverlayBackend {
             GpuiCallWindowView::new(
                 window,
                 cx,
-                data_source,
-                commands,
-                config.theme,
-                config.dock_button_label,
-                entity_open,
-                control_rx,
-                false,
+                GpuiCallWindowInit {
+                    data_source,
+                    commands,
+                    theme: config.theme,
+                    dock_button_label: config.dock_button_label,
+                    is_open: entity_open,
+                    control_rx,
+                    close_removes_os_window: false,
+                },
             )
         });
         let focus = entity.read(cx).focus_handle(cx);
@@ -202,13 +206,16 @@ fn open_gpui_window(cx: &mut App, req: OpenWindowRequest) {
     );
     let min_size = size(px(req.config.min_width), px(req.config.min_height));
     let title = req.config.title;
-    let theme = req.config.theme;
-    let dock_label = req.config.dock_button_label;
-    let data_source = req.data_source;
-    let commands = req.commands;
-    let is_open = req.is_open;
-    let is_open_err = is_open.clone();
-    let control_rx = req.control_rx;
+    let is_open_err = req.is_open.clone();
+    let init = GpuiCallWindowInit {
+        data_source: req.data_source,
+        commands: req.commands,
+        theme: req.config.theme,
+        dock_button_label: req.config.dock_button_label,
+        is_open: req.is_open,
+        control_rx: req.control_rx,
+        close_removes_os_window: true,
+    };
 
     let open_task = cx.open_window(
         WindowOptions {
@@ -221,19 +228,7 @@ fn open_gpui_window(cx: &mut App, req: OpenWindowRequest) {
             ..Default::default()
         },
         move |window, cx| {
-            let entity = cx.new(|cx| {
-                GpuiCallWindowView::new(
-                    window,
-                    cx,
-                    data_source,
-                    commands,
-                    theme,
-                    dock_label,
-                    is_open,
-                    control_rx,
-                    true,
-                )
-            });
+            let entity = cx.new(|cx| GpuiCallWindowView::new(window, cx, init));
             let focus = entity.read(cx).focus_handle(cx);
             window.focus(&focus, cx);
             entity
@@ -327,11 +322,9 @@ impl GpuiStandaloneHost {
     /// Block the OS main thread, servicing pop-out call window requests until shutdown.
     pub fn run(mut self) {
         // Wait for the first request without starting GPUI/AppKit yet.
-        let first_open = loop {
-            match futures::executor::block_on(self.rx.next()) {
-                Some(HostRequest::Open(req)) => break req,
-                Some(HostRequest::Shutdown) | None => return,
-            }
+        let first_open = match futures::executor::block_on(self.rx.next()) {
+            Some(HostRequest::Open(req)) => req,
+            Some(HostRequest::Shutdown) | None => return,
         };
 
         let mut remaining_rx = self.rx;
@@ -339,8 +332,6 @@ impl GpuiStandaloneHost {
 
         gpui_platform::application().run(move |cx: &mut App| {
             bind_call_window_keys(cx);
-            // In standalone (CLI) mode, Cmd+Q on a focused call window docks/closes the window
-            // rather than killing the terminal session unexpectedly.
             cx.bind_keys([KeyBinding::new(
                 "cmd-q",
                 CallWindowDock,
@@ -357,7 +348,6 @@ impl GpuiStandaloneHost {
 
             open_gpui_window(cx, first_open);
 
-            // Keep listening for subsequent pop-out requests and clean shutdown signals.
             cx.spawn(async move |cx| {
                 while let Some(req) = remaining_rx.next().await {
                     match req {

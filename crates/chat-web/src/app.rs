@@ -1,5 +1,8 @@
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
 use futures_timer::Delay;
@@ -10,7 +13,10 @@ use streuen_call_ui::{
 };
 use streuen_chat::{
     ActiveCallSnapshot, ChatApp, ContactTicket, DeviceInventory, PairingTicket, app,
-    media::generate_test_pattern_frame,
+    media::{
+        generate_test_pattern_frame,
+        web::{enumerate_browser_devices, play_mulaw_audio_frame},
+    },
 };
 use streuen_storage::{
     ChannelInfo, ChannelKind, ContactRecord, ConversationId, MediaSettings, MessageBlock, UserId,
@@ -18,11 +24,9 @@ use streuen_storage::{
 use web_sys::AudioContext;
 use yew::prelude::*;
 
-use crate::chat::Chat;
-use crate::chat::web_media::{enumerate_browser_devices, play_mulaw_audio_frame};
+use crate::chat::{CallCallbacks, Chat};
 
 pub enum AppMsg {
-    RegisterAppHandler(app::AppCallback),
     SwarmDispatchEvent(app::ToChat),
     AddContactTicket(ContactTicket),
     RedeemPairingTicket(PairingTicket),
@@ -54,7 +58,6 @@ pub enum AppMsg {
         recipient_user: Option<UserId>,
     },
     PollSwarm,
-    Receive(app::ToApp),
 }
 
 pub struct App {
@@ -65,7 +68,7 @@ pub struct App {
     device_inventory: DeviceInventory,
     audio_ctx: Option<AudioContext>,
     video_tick: u64,
-    revision: u64,
+    alive: Arc<AtomicBool>,
 }
 
 impl Component for App {
@@ -83,12 +86,20 @@ impl Component for App {
             chat_app.device_peer_id().to_base58()
         );
 
+        let alive = Arc::new(AtomicBool::new(true));
+        let poll_alive = Arc::clone(&alive);
         let link = ctx.link().clone();
         wasm_bindgen_futures::spawn_local(async move {
             let inv = enumerate_browser_devices().await;
+            if !poll_alive.load(Ordering::Relaxed) {
+                return;
+            }
             link.send_message(AppMsg::DevicesEnumerated(inv));
-            loop {
+            while poll_alive.load(Ordering::Relaxed) {
                 Delay::new(Duration::from_millis(150)).await;
+                if !poll_alive.load(Ordering::Relaxed) {
+                    break;
+                }
                 link.send_message(AppMsg::PollSwarm);
             }
         });
@@ -101,16 +112,17 @@ impl Component for App {
             device_inventory,
             audio_ctx: None,
             video_tick: 0,
-            revision: 0,
+            alive,
         }
+    }
+
+    fn destroy(&mut self, _ctx: &Context<Self>) {
+        self.alive.store(false, Ordering::Relaxed);
+        self.call_window.dock();
     }
 
     fn update(&mut self, ctx: &Context<Self>, msg: Self::Message) -> bool {
         match msg {
-            AppMsg::RegisterAppHandler(handler) => {
-                self.chat_app.register_app_handler(handler);
-                false
-            }
             AppMsg::SwarmDispatchEvent(event) => {
                 self.chat_app.chat_dispatch(event);
                 false
@@ -120,7 +132,6 @@ impl Component for App {
                 match self.chat_app.add_contact_ticket(ticket) {
                     Ok(_) => {
                         self.status_message = Some(format!("Added & dialing contact: {name}"));
-                        self.revision += 1;
                     }
                     Err(e) => {
                         self.status_message = Some(format!("Contact error: {e}"));
@@ -159,7 +170,6 @@ impl Component for App {
                             kind.icon(),
                             name.trim()
                         ));
-                        self.revision += 1;
                     }
                     Err(e) => {
                         self.status_message = Some(format!("Create channel error: {e}"));
@@ -169,13 +179,8 @@ impl Component for App {
             }
             AppMsg::LeaveChannel(conv_id) => {
                 match self.chat_app.leave_channel(conv_id) {
-                    Ok(_) => {
-                        self.status_message = Some("Left channel".to_string());
-                        self.revision += 1;
-                    }
-                    Err(e) => {
-                        self.status_message = Some(format!("Leave channel error: {e}"));
-                    }
+                    Ok(_) => self.status_message = Some("Left channel".to_string()),
+                    Err(e) => self.status_message = Some(format!("Leave channel error: {e}")),
                 }
                 true
             }
@@ -194,7 +199,6 @@ impl Component for App {
                             "Invited {} to {channel_name}",
                             invitee_user_id.short()
                         ));
-                        self.revision += 1;
                     }
                     Err(e) => {
                         self.status_message = Some(format!("Invite failed: {e}"));
@@ -210,7 +214,6 @@ impl Component for App {
                             snap.channel_kind.label().to_lowercase(),
                             snap.channel_name
                         ));
-                        self.revision += 1;
                     }
                     Err(e) => {
                         self.status_message = Some(format!("Join call failed: {e}"));
@@ -222,7 +225,6 @@ impl Component for App {
                 let _ = self.chat_app.drop_call();
                 self.call_window.dock();
                 self.status_message = Some("Dropped from call".to_string());
-                self.revision += 1;
                 true
             }
             AppMsg::ToggleMute => {
@@ -232,7 +234,6 @@ impl Component for App {
                     } else {
                         "Microphone unmuted".to_string()
                     });
-                    self.revision += 1;
                 }
                 true
             }
@@ -243,7 +244,6 @@ impl Component for App {
                     } else {
                         "Audio output enabled".to_string()
                     });
-                    self.revision += 1;
                 }
                 true
             }
@@ -254,7 +254,6 @@ impl Component for App {
                     } else {
                         "Camera disabled".to_string()
                     });
-                    self.revision += 1;
                 }
                 true
             }
@@ -264,6 +263,10 @@ impl Component for App {
                         Some("Join a voice or video call first to pop it out".to_string());
                     return true;
                 };
+                if self.call_window.is_open() {
+                    self.status_message = Some("Call window is already open".to_string());
+                    return true;
+                }
                 let config = CallWindowConfig::for_call(
                     &snap,
                     CallWindowTheme::dark_default(),
@@ -300,36 +303,28 @@ impl Component for App {
                         self.status_message = Some(format!("Pop out failed: {e}"));
                     }
                 }
-                self.revision += 1;
                 true
             }
             AppMsg::DockCallWindow => {
                 if self.call_window.dock() {
                     self.status_message = Some("Docked call back into main view".to_string());
-                    self.revision += 1;
                     true
                 } else {
                     false
                 }
             }
             AppMsg::CallWindowClosed => {
-                self.call_window
-                    .sync_has_active_call(self.chat_app.active_call_light().is_some());
-                if self.chat_app.active_call_light().is_some() {
+                let has_call = self.chat_app.active_call_light().is_some();
+                self.call_window.sync_has_active_call(has_call);
+                if has_call {
                     self.status_message = Some("Call docked back into main view".to_string());
                 }
-                self.revision += 1;
                 true
             }
             AppMsg::UpdateMediaSettings(settings) => {
                 match self.chat_app.update_media_settings(settings) {
-                    Ok(_) => {
-                        self.status_message = Some("Saved audio/video settings".to_string());
-                        self.revision += 1;
-                    }
-                    Err(e) => {
-                        self.status_message = Some(format!("Media settings error: {e}"));
-                    }
+                    Ok(_) => self.status_message = Some("Saved audio/video settings".to_string()),
+                    Err(e) => self.status_message = Some(format!("Media settings error: {e}")),
                 }
                 true
             }
@@ -347,7 +342,6 @@ impl Component for App {
                     || !inv.video_inputs.is_empty()
                 {
                     self.device_inventory = inv;
-                    self.revision += 1;
                     true
                 } else {
                     false
@@ -358,23 +352,25 @@ impl Component for App {
                 text,
                 recipient_user,
             } => {
-                match self
+                if let Err(e) = self
                     .chat_app
                     .send_text_message(conversation_id, text, recipient_user)
                 {
-                    Ok(_) => {
-                        self.revision += 1;
-                    }
-                    Err(e) => {
-                        self.status_message = Some(format!("Send failed: {e}"));
-                    }
+                    self.status_message = Some(format!("Send failed: {e}"));
                 }
                 true
             }
             AppMsg::PollSwarm => {
-                // If in an active Video call with camera enabled, emit live preview/outbound frames.
                 let mut changed = false;
-                if let Some(call) = self.chat_app.active_call() {
+                let active_light = self.chat_app.active_call_light();
+                let has_call = active_light.is_some();
+                if self.call_window.sync_has_active_call(has_call) {
+                    changed = true;
+                }
+
+                let mut deafened = false;
+                if let Some((call, _, _)) = active_light {
+                    deafened = call.local_deafened;
                     if call.channel_kind.supports_video() && call.local_video_enabled {
                         let settings = self.chat_app.media_settings();
                         let (pw, ph) = settings.video_resolution.preview_dimensions();
@@ -395,12 +391,7 @@ impl Component for App {
                 if events.is_empty() && !changed {
                     return false;
                 }
-                let settings = self.chat_app.media_settings();
-                let deafened = self
-                    .chat_app
-                    .active_call()
-                    .map(|c| c.local_deafened)
-                    .unwrap_or(false);
+                let output_volume = self.chat_app.media_settings().output_volume;
 
                 for ev in &events {
                     match ev {
@@ -445,7 +436,7 @@ impl Component for App {
                                 &mut self.audio_ctx,
                                 mulaw_bytes,
                                 *sample_rate_hz,
-                                settings.output_volume,
+                                output_volume,
                                 deafened,
                             );
                         }
@@ -455,12 +446,6 @@ impl Component for App {
                         _ => {}
                     }
                 }
-                self.revision += 1;
-                true
-            }
-            AppMsg::Receive(msg) => {
-                tracing::debug!("Received event in chat app: {msg:?}");
-                self.revision += 1;
                 true
             }
         }
@@ -468,7 +453,6 @@ impl Component for App {
 
     fn view(&self, ctx: &Context<Self>) -> Html {
         let swarm_dispatch = ctx.link().callback(AppMsg::SwarmDispatchEvent);
-        let register_app_cb = ctx.link().callback(AppMsg::RegisterAppHandler);
         let add_contact_cb = ctx.link().callback(AppMsg::AddContactTicket);
         let redeem_pairing_cb = ctx.link().callback(AppMsg::RedeemPairingTicket);
         let create_pairing_cb = ctx.link().callback(|_| AppMsg::CreatePairingTicket);
@@ -483,13 +467,15 @@ impl Component for App {
                 invitee_user_id,
             },
         );
-        let join_call_cb = ctx.link().callback(AppMsg::JoinCall);
-        let drop_call_cb = ctx.link().callback(|_| AppMsg::DropCall);
-        let toggle_mute_cb = ctx.link().callback(|_| AppMsg::ToggleMute);
-        let toggle_deafen_cb = ctx.link().callback(|_| AppMsg::ToggleDeafen);
-        let toggle_video_cb = ctx.link().callback(|_| AppMsg::ToggleVideo);
-        let pop_out_call_cb = ctx.link().callback(|_| AppMsg::PopOutCall);
-        let dock_call_cb = ctx.link().callback(|_| AppMsg::DockCallWindow);
+        let call_callbacks = CallCallbacks {
+            join: ctx.link().callback(AppMsg::JoinCall),
+            drop: ctx.link().callback(|_| AppMsg::DropCall),
+            toggle_mute: ctx.link().callback(|_| AppMsg::ToggleMute),
+            toggle_deafen: ctx.link().callback(|_| AppMsg::ToggleDeafen),
+            toggle_video: ctx.link().callback(|_| AppMsg::ToggleVideo),
+            pop_out: ctx.link().callback(|_| AppMsg::PopOutCall),
+            dock: ctx.link().callback(|_| AppMsg::DockCallWindow),
+        };
         let call_popped_out = self.call_window.is_open();
         let call_window_slot = self.call_window.backend().slot();
         let update_media_settings_cb = ctx.link().callback(AppMsg::UpdateMediaSettings);
@@ -518,7 +504,12 @@ impl Component for App {
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
         let call_counts: BTreeMap<ConversationId, usize> = self.chat_app.all_call_counts();
-        let active_call: Option<ActiveCallSnapshot> = self.chat_app.active_call();
+        let active_call: Option<ActiveCallSnapshot> = if call_popped_out {
+            // Avoid cloning RGB frames when the popped-out call window owns video rendering.
+            self.chat_app.active_call_light().map(|(snap, _, _)| snap)
+        } else {
+            self.chat_app.active_call()
+        };
         let media_settings = self.chat_app.media_settings();
 
         let mut messages_by_conv: Vec<(ConversationId, Vec<MessageBlock>)> = Vec::new();
@@ -550,20 +541,13 @@ impl Component for App {
                     device_inventory={self.device_inventory.clone()}
                     messages_by_conv={messages_by_conv}
                     swarm_dispatch_cb={swarm_dispatch}
-                    register_app_cb={register_app_cb}
                     add_contact_cb={add_contact_cb}
                     redeem_pairing_cb={redeem_pairing_cb}
                     create_pairing_cb={create_pairing_cb}
                     create_channel_cb={create_channel_cb}
                     leave_channel_cb={leave_channel_cb}
                     invite_to_channel_cb={invite_to_channel_cb}
-                    join_call_cb={join_call_cb}
-                    drop_call_cb={drop_call_cb}
-                    toggle_mute_cb={toggle_mute_cb}
-                    toggle_deafen_cb={toggle_deafen_cb}
-                    toggle_video_cb={toggle_video_cb}
-                    pop_out_call_cb={pop_out_call_cb}
-                    dock_call_cb={dock_call_cb}
+                    call_callbacks={call_callbacks}
                     call_popped_out={call_popped_out}
                     update_media_settings_cb={update_media_settings_cb}
                     refresh_devices_cb={refresh_devices_cb}

@@ -10,16 +10,6 @@ impl StreuenApp {
         palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let at_rest = if std::env::var("STREUEN_PASSPHRASE")
-            .ok()
-            .filter(|p| !p.is_empty())
-            .is_some()
-        {
-            "Encrypted (Argon2id + AES-256-GCM)"
-        } else {
-            "Local 0600 file (set STREUEN_PASSPHRASE to encrypt)"
-        };
-
         let stat_card = |label: &'static str, value: String, highlight: bool| {
             div()
                 .flex_1()
@@ -184,7 +174,7 @@ impl StreuenApp {
                             .child(info_row("Display Name", self.display_name.clone()))
                             .child(info_row("Root UserId", self.local_user_id.to_string()))
                             .child(info_row("Device PeerId", self.device_peer_id.to_base58()))
-                            .child(info_row("At-Rest Storage", at_rest.to_string())),
+                            .child(info_row("At-Rest Storage", self.storage_status.to_string())),
                     ),
             )
             // Quick Actions Card

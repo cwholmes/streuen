@@ -30,6 +30,13 @@ static int32_t streuen_request_media_access(AVMediaType mediaType, int32_t timeo
     }
 
     // Request permission and wait briefly (bounded so headless tests never hang).
+    if (timeoutMs <= 0) {
+        [AVCaptureDevice requestAccessForMediaType:mediaType completionHandler:^(BOOL _ok) {
+            (void)_ok;
+        }];
+        return 0;
+    }
+
     __block BOOL granted = NO;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     [AVCaptureDevice requestAccessForMediaType:mediaType completionHandler:^(BOOL ok) {
@@ -37,14 +44,12 @@ static int32_t streuen_request_media_access(AVMediaType mediaType, int32_t timeo
         dispatch_semaphore_signal(sem);
     }];
 
-    if (timeoutMs > 0) {
-        dispatch_time_t waitTime =
-            dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeoutMs * NSEC_PER_MSEC);
-        long res = dispatch_semaphore_wait(sem, waitTime);
-        if (res != 0) {
-            // Still awaiting user prompt response.
-            return 0;
-        }
+    dispatch_time_t waitTime =
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeoutMs * NSEC_PER_MSEC);
+    long res = dispatch_semaphore_wait(sem, waitTime);
+    if (res != 0) {
+        // Still awaiting user prompt response.
+        return 0;
     }
     return granted ? 1 : 2;
 }

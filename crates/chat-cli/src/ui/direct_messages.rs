@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     buffer::Buffer,
-    layout::{Constraint, Direction, Flex, Layout, Rect},
+    layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Widget},
@@ -13,12 +13,7 @@ use streuen_storage::{ChannelInfo, ContactRecord, ConversationId, MessageBlock, 
 use crate::event::{AppEvent, EventSender};
 use crate::ui::chat_view::render_message_pane;
 use crate::ui::input::TextInput;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DmFocus {
-    Sidebar,
-    Composer,
-}
+use crate::ui::widgets::{PaneFocus, centered_modal_rect};
 
 #[derive(Clone, Debug)]
 pub enum DmModal {
@@ -44,7 +39,7 @@ pub struct DirectMessages {
     channel_members: HashMap<ConversationId, Vec<UserId>>,
     messages_by_conv: HashMap<ConversationId, Vec<MessageBlock>>,
     selected_idx: usize,
-    focus: DmFocus,
+    focus: PaneFocus,
     composer: TextInput,
     scroll_from_bottom: usize,
     modal: Option<DmModal>,
@@ -61,7 +56,7 @@ impl DirectMessages {
             channel_members: HashMap::new(),
             messages_by_conv: HashMap::new(),
             selected_idx: 0,
-            focus: DmFocus::Sidebar,
+            focus: PaneFocus::Sidebar,
             composer: TextInput::new(),
             scroll_from_bottom: 0,
             modal: None,
@@ -69,13 +64,13 @@ impl DirectMessages {
     }
 
     pub fn is_capturing_text(&self) -> bool {
-        self.focus == DmFocus::Composer || self.modal.is_some()
+        self.focus == PaneFocus::Composer || self.modal.is_some()
     }
 
     pub fn mode_label(&self) -> &'static str {
         if self.modal.is_some() {
             "MODAL"
-        } else if self.focus == DmFocus::Composer {
+        } else if self.focus == PaneFocus::Composer {
             "TYPING"
         } else {
             "NORMAL"
@@ -88,7 +83,7 @@ impl DirectMessages {
                 DmModal::AddContact { .. } => "Tab: Next Field  Enter: Add Contact  Esc: Cancel",
                 DmModal::InviteToChannel { .. } => "j/k: Choose Channel  Enter: Send Invite  Esc: Cancel",
             }
-        } else if self.focus == DmFocus::Composer {
+        } else if self.focus == PaneFocus::Composer {
             "Enter: Send  Esc/Tab: Sidebar  PgUp/PgDn: Scroll  Ctrl+A: Add User  Ctrl+I: Invite"
         } else {
             "j/k: Select  Enter/Tab: Type  a: Add User  i: Invite to Channel  d: Remove  c: Copy Ticket"
@@ -129,8 +124,7 @@ impl DirectMessages {
 
         self.local_user_id = chat_app.user_id();
         self.contacts = chat_app.contacts();
-        self.contacts
-            .sort_by(|a, b| a.nickname.to_lowercase().cmp(&b.nickname.to_lowercase()));
+        self.contacts.sort_by_key(|a| a.nickname.to_lowercase());
 
         self.online_users.clear();
         self.nicknames = chat_app.known_display_names().into_iter().collect();
@@ -161,10 +155,10 @@ impl DirectMessages {
             );
         }
 
-        if let Some(prev_uid) = prev_selected_uid {
-            if let Some(pos) = self.contacts.iter().position(|c| c.user_id == prev_uid) {
-                self.selected_idx = pos;
-            }
+        if let Some(prev_uid) = prev_selected_uid
+            && let Some(pos) = self.contacts.iter().position(|c| c.user_id == prev_uid)
+        {
+            self.selected_idx = pos;
         }
         if self.selected_idx >= self.contacts.len() {
             self.selected_idx = self.contacts.len().saturating_sub(1);
@@ -192,7 +186,7 @@ impl Widget for &DirectMessages {
             .split(area);
 
         // Left pane: Direct Message contacts
-        let sidebar_focused = self.focus == DmFocus::Sidebar && self.modal.is_none();
+        let sidebar_focused = self.focus == PaneFocus::Sidebar && self.modal.is_none();
         let sidebar_border = if sidebar_focused {
             Style::default()
                 .fg(Color::Yellow)
@@ -315,7 +309,7 @@ impl Widget for &DirectMessages {
             buf,
         );
 
-        let composer_title = if self.focus == DmFocus::Composer {
+        let composer_title = if self.focus == PaneFocus::Composer {
             " Message [Enter: send | Esc/Tab: sidebar] "
         } else {
             " Message [Enter/Tab to type] "
@@ -323,7 +317,7 @@ impl Widget for &DirectMessages {
         self.composer.render_box(
             composer_title,
             "Type a direct message...",
-            self.focus == DmFocus::Composer && self.modal.is_none(),
+            self.focus == PaneFocus::Composer && self.modal.is_none(),
             right[1],
             buf,
         );
@@ -348,12 +342,7 @@ fn render_dm_modal(
             nickname,
             active_field,
         } => {
-            let [v] = Layout::vertical([Constraint::Length(12)])
-                .flex(Flex::Center)
-                .areas(area);
-            let [popup] = Layout::horizontal([Constraint::Percentage(75)])
-                .flex(Flex::Center)
-                .areas(v);
+            let popup = centered_modal_rect(area, 75, 12);
 
             Clear.render(popup, buf);
             let outer = Block::default()
@@ -410,12 +399,7 @@ fn render_dm_modal(
             selected_channel,
         } => {
             let height = (channels.len() as u16 + 6).clamp(8, 18);
-            let [v] = Layout::vertical([Constraint::Length(height)])
-                .flex(Flex::Center)
-                .areas(area);
-            let [popup] = Layout::horizontal([Constraint::Percentage(60)])
-                .flex(Flex::Center)
-                .areas(v);
+            let popup = centered_modal_rect(area, 60, height);
 
             Clear.render(popup, buf);
             let outer = Block::default()
@@ -621,26 +605,24 @@ impl super::Handler for DirectMessages {
 
         // 4. Focus-specific handling
         match self.focus {
-            DmFocus::Composer => match key_event.code {
+            PaneFocus::Composer => match key_event.code {
                 KeyCode::Esc | KeyCode::Tab => {
-                    self.focus = DmFocus::Sidebar;
+                    self.focus = PaneFocus::Sidebar;
                     Ok(())
                 }
                 KeyCode::Enter => {
                     let text = self.composer.take_trimmed();
-                    if !text.is_empty() {
-                        if let Some(contact_uid) =
+                    if !text.is_empty()
+                        && let Some(contact_uid) =
                             self.selected_contact().map(|c| c.user_id.clone())
-                        {
-                            let dm_id =
-                                ConversationId::direct(&self.local_user_id, &contact_uid);
-                            self.scroll_from_bottom = 0;
-                            event_sender.send(AppEvent::SendMessage {
-                                conversation_id: dm_id,
-                                text,
-                                recipient_user: Some(contact_uid),
-                            })?;
-                        }
+                    {
+                        let dm_id = ConversationId::direct(&self.local_user_id, &contact_uid);
+                        self.scroll_from_bottom = 0;
+                        event_sender.send(AppEvent::SendMessage {
+                            conversation_id: dm_id,
+                            text,
+                            recipient_user: Some(contact_uid),
+                        })?;
                     }
                     Ok(())
                 }
@@ -649,7 +631,7 @@ impl super::Handler for DirectMessages {
                     Ok(())
                 }
             },
-            DmFocus::Sidebar => match key_event.code {
+            PaneFocus::Sidebar => match key_event.code {
                 KeyCode::Up | KeyCode::Char('k') => {
                     if self.selected_idx > 0 {
                         self.selected_idx -= 1;
@@ -666,7 +648,7 @@ impl super::Handler for DirectMessages {
                 }
                 KeyCode::Enter | KeyCode::Tab => {
                     if !self.contacts.is_empty() {
-                        self.focus = DmFocus::Composer;
+                        self.focus = PaneFocus::Composer;
                     } else {
                         self.open_add_contact_modal();
                     }

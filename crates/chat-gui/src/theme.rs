@@ -162,7 +162,6 @@ impl ThemeConfig {
 /// Resolved semantic color tokens for painting the GPUI interface.
 #[derive(Clone, Copy, Debug)]
 pub struct ThemePalette {
-    pub mode: ThemeMode,
     pub window_bg: Hsla,
     pub rail_bg: Hsla,
     pub sidebar_bg: Hsla,
@@ -190,11 +189,9 @@ pub struct ThemePalette {
     pub success_fg: Hsla,
 
     pub warning: Hsla,
-    pub warning_soft: Hsla,
     pub warning_fg: Hsla,
 
     pub danger: Hsla,
-    pub danger_soft: Hsla,
     pub danger_fg: Hsla,
 
     pub msg_self_author: Hsla,
@@ -432,11 +429,9 @@ impl ThemePalette {
         let success_fg = c(if is_dark { 0x052E16 } else { 0xFFFFFF });
 
         let warning = c(warning_hex);
-        let warning_soft = with_alpha(warning_hex, if is_dark { 0.20 } else { 0.14 });
         let warning_fg = c(if is_dark { 0x451A03 } else { 0xFFFFFF });
 
         let danger = c(danger_hex);
-        let danger_soft = with_alpha(danger_hex, if is_dark { 0.20 } else { 0.13 });
         let danger_fg = c(0xFFFFFF);
 
         let msg_self_author = success;
@@ -444,7 +439,6 @@ impl ThemePalette {
         let msg_system = warning;
 
         Self {
-            mode: cfg.mode,
             window_bg,
             rail_bg,
             sidebar_bg,
@@ -467,10 +461,8 @@ impl ThemePalette {
             success_soft,
             success_fg,
             warning,
-            warning_soft,
             warning_fg,
             danger,
-            danger_soft,
             danger_fg,
             msg_self_author,
             msg_peer_author,

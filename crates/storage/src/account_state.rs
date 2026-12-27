@@ -1,25 +1,40 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
-use aes_gcm::aead::{Aead, KeyInit};
-use aes_gcm::{Aes256Gcm, Nonce};
 use serde::{Deserialize, Serialize};
 
+use crate::crypto::{aead_decrypt, aead_encrypt};
 use crate::dag::ConversationId;
+use crate::dag_util::{
+    DagNode, collect_dag_nodes, insert_dag_node, missing_dag_hashes, next_parents_and_clock,
+};
 use crate::error::StorageError;
 use crate::hash::ContentHash;
 use crate::identity::{IdentityChain, PeerId, SigningKeypair, UserId};
 use crate::media::{ChannelInfo, ChannelKind};
 
 /// Contact record synchronized across a user's own devices.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContactRecord {
     pub user_id: UserId,
     pub nickname: String,
     pub updated_at_ms: u64,
     /// Shared secret derived during initial contact ticket exchange for private rendezvous topics.
     pub shared_secret: Option<[u8; 32]>,
-    /// Last-known multiaddr strings for dialing this contact's devices.
+    /// Last-known network address hints for dialing this contact's devices.
     pub hint_addrs: Vec<String>,
+}
+
+impl fmt::Debug for ContactRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ContactRecord")
+            .field("user_id", &self.user_id)
+            .field("nickname", &self.nickname)
+            .field("updated_at_ms", &self.updated_at_ms)
+            .field("has_shared_secret", &self.shared_secret.is_some())
+            .field("hint_addrs", &self.hint_addrs)
+            .finish()
+    }
 }
 
 /// CRDT operation recorded in the user's private Account State log.
@@ -78,7 +93,22 @@ pub struct AccountStateEntry {
     pub signature: Vec<u8>,
 }
 
+impl DagNode for AccountStateEntry {
+    fn node_id(&self) -> ContentHash {
+        self.id
+    }
+
+    fn node_parents(&self) -> &[ContentHash] {
+        &self.parents
+    }
+
+    fn node_lamport_clock(&self) -> u64 {
+        self.lamport_clock
+    }
+}
+
 impl AccountStateEntry {
+    /// Construct and sign a new `AccountStateEntry`.
     pub fn new_signed(
         mut parents: Vec<ContentHash>,
         device_keypair: &SigningKeypair,
@@ -111,6 +141,7 @@ impl AccountStateEntry {
         })
     }
 
+    /// Verify content hash and Ed25519 signature against `owner_chain`.
     pub fn verify(&self, owner_chain: &IdentityChain) -> Result<(), StorageError> {
         let body = AccountStateEntryBody {
             parents: &self.parents,
@@ -139,23 +170,16 @@ impl AccountStateEntry {
     /// Encrypt this entry with AES-256-GCM for confidential storage or sync between own devices.
     pub fn encrypt(&self, key: &[u8; 32]) -> Result<EncryptedAccountEntry, StorageError> {
         let plaintext = serde_json::to_vec(self)?;
-        let mut nonce_bytes = [0u8; 12];
-        getrandom::fill(&mut nonce_bytes)
-            .map_err(|e| StorageError::Crypto(format!("rng failed: {e}")))?;
-        let cipher = Aes256Gcm::new_from_slice(key)
-            .map_err(|e| StorageError::Crypto(e.to_string()))?;
-        let ciphertext = cipher
-            .encrypt(&Nonce::from(nonce_bytes), plaintext.as_ref())
-            .map_err(|e| StorageError::Crypto(e.to_string()))?;
+        let (nonce, ciphertext) = aead_encrypt(key, &plaintext, &[])?;
         Ok(EncryptedAccountEntry {
             id: self.id,
-            nonce: nonce_bytes,
+            nonce,
             ciphertext,
         })
     }
 }
 
-/// AES-256-GCM encrypted wrapper around an `AccountStateEntry`.
+/// AES-256-GCM encrypted wrapper around an [`AccountStateEntry`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncryptedAccountEntry {
     pub id: ContentHash,
@@ -164,18 +188,14 @@ pub struct EncryptedAccountEntry {
 }
 
 impl EncryptedAccountEntry {
+    /// Decrypt and deserialize the inner [`AccountStateEntry`].
     pub fn decrypt(&self, key: &[u8; 32]) -> Result<AccountStateEntry, StorageError> {
-        let cipher = Aes256Gcm::new_from_slice(key)
-            .map_err(|e| StorageError::Crypto(e.to_string()))?;
-        let plaintext = cipher
-            .decrypt(&Nonce::from(self.nonce), self.ciphertext.as_ref())
-            .map_err(|e| StorageError::Crypto(e.to_string()))?;
-        let entry: AccountStateEntry = serde_json::from_slice(&plaintext)?;
-        Ok(entry)
+        let plaintext = aead_decrypt(key, &self.nonce, &self.ciphertext, &[])?;
+        Ok(serde_json::from_slice(&plaintext)?)
     }
 }
 
-/// Materialized CRDT view computed deterministically from an `AccountStateLog`.
+/// Materialized CRDT view computed deterministically from an [`AccountStateLog`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AccountStateView {
     pub display_name: Option<String>,
@@ -187,7 +207,7 @@ pub struct AccountStateView {
 }
 
 impl AccountStateView {
-    /// Return all joined channels with their resolved `ChannelKind`.
+    /// Return all joined channels with their resolved [`ChannelKind`].
     pub fn channel_infos(&self) -> Vec<ChannelInfo> {
         self.channels
             .iter()
@@ -208,6 +228,17 @@ impl AccountStateView {
     }
 }
 
+type LwwRank = (u64, u64, ContentHash);
+
+fn lww_wins<K: Ord>(ranks: &mut BTreeMap<K, LwwRank>, key: K, rank: LwwRank) -> bool {
+    if ranks.get(&key).is_none_or(|prev| rank >= *prev) {
+        ranks.insert(key, rank);
+        true
+    } else {
+        false
+    }
+}
+
 /// Hash-linked CRDT log storing private account metadata synced across a user's own devices.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountStateLog {
@@ -220,30 +251,26 @@ impl AccountStateLog {
         Self::default()
     }
 
+    /// Append a locally authored CRDT operation pointing to all current heads.
     pub fn append_local(
         &mut self,
         device_keypair: &SigningKeypair,
         timestamp_ms: u64,
         op: AccountStateOp,
     ) -> Result<AccountStateEntry, StorageError> {
-        let parents: Vec<ContentHash> = self.heads.iter().copied().collect();
-        let max_clock = parents
-            .iter()
-            .filter_map(|h| self.entries.get(h))
-            .map(|e| e.lamport_clock)
-            .max()
-            .unwrap_or(0);
+        let (parents, lamport_clock) = next_parents_and_clock(&self.entries, &self.heads);
         let entry = AccountStateEntry::new_signed(
             parents,
             device_keypair,
-            max_clock + 1,
+            lamport_clock,
             timestamp_ms,
             op,
         )?;
-        self.insert_unchecked(entry.clone());
+        insert_dag_node(&mut self.entries, &mut self.heads, entry.clone());
         Ok(entry)
     }
 
+    /// Verify an entry against `owner_chain` and insert it into the log if not already present.
     pub fn insert_verified(
         &mut self,
         entry: AccountStateEntry,
@@ -253,24 +280,8 @@ impl AccountStateLog {
             return Ok(false);
         }
         entry.verify(owner_chain)?;
-        self.insert_unchecked(entry);
+        insert_dag_node(&mut self.entries, &mut self.heads, entry);
         Ok(true)
-    }
-
-    fn insert_unchecked(&mut self, entry: AccountStateEntry) {
-        let id = entry.id;
-        let parents = entry.parents.clone();
-        self.entries.insert(id, entry);
-        for p in &parents {
-            self.heads.remove(p);
-        }
-        let referenced = self
-            .entries
-            .values()
-            .any(|e| e.parents.iter().any(|p| *p == id));
-        if !referenced {
-            self.heads.insert(id);
-        }
     }
 
     pub fn heads(&self) -> Vec<ContentHash> {
@@ -278,30 +289,14 @@ impl AccountStateLog {
     }
 
     pub fn missing_hashes(&self, remote_heads: &[ContentHash]) -> Vec<ContentHash> {
-        let mut missing = BTreeSet::new();
-        for h in remote_heads {
-            if !self.entries.contains_key(h) {
-                missing.insert(*h);
-            }
-        }
-        for e in self.entries.values() {
-            for p in &e.parents {
-                if !self.entries.contains_key(p) {
-                    missing.insert(*p);
-                }
-            }
-        }
-        missing.into_iter().collect()
+        missing_dag_hashes(&self.entries, remote_heads)
     }
 
     pub fn entries_for_hashes(&self, wanted: &[ContentHash]) -> Vec<AccountStateEntry> {
-        wanted
-            .iter()
-            .filter_map(|h| self.entries.get(h).cloned())
-            .collect()
+        collect_dag_nodes(&self.entries, wanted)
     }
 
-    /// Deterministically reduce all CRDT entries into a converged `AccountStateView`.
+    /// Deterministically reduce all CRDT entries into a converged [`AccountStateView`].
     pub fn materialize(&self) -> AccountStateView {
         let mut view = AccountStateView::default();
 
@@ -309,21 +304,16 @@ impl AccountStateLog {
         let mut ordered: Vec<&AccountStateEntry> = self.entries.values().collect();
         ordered.sort_by_key(|e| (e.lamport_clock, e.timestamp_ms, e.id));
 
-        let mut contact_ts: BTreeMap<UserId, (u64, u64, ContentHash)> = BTreeMap::new();
-        let mut channel_ts: BTreeMap<ConversationId, (u64, u64, ContentHash)> = BTreeMap::new();
-        let mut mute_ts: BTreeMap<ConversationId, (u64, u64, ContentHash)> = BTreeMap::new();
-        let mut display_name_ts: Option<(u64, u64, ContentHash)> = None;
+        let mut contact_ts: BTreeMap<UserId, LwwRank> = BTreeMap::new();
+        let mut channel_ts: BTreeMap<ConversationId, LwwRank> = BTreeMap::new();
+        let mut mute_ts: BTreeMap<ConversationId, LwwRank> = BTreeMap::new();
+        let mut display_name_ts: Option<LwwRank> = None;
 
         for entry in ordered {
             match &entry.op {
                 AccountStateOp::UpsertContact(record) => {
                     let rank = (record.updated_at_ms, entry.lamport_clock, entry.id);
-                    let replace = contact_ts
-                        .get(&record.user_id)
-                        .map(|prev| rank >= *prev)
-                        .unwrap_or(true);
-                    if replace {
-                        contact_ts.insert(record.user_id.clone(), rank);
+                    if lww_wins(&mut contact_ts, record.user_id.clone(), rank) {
                         view.contacts.insert(record.user_id.clone(), record.clone());
                     }
                 }
@@ -332,12 +322,7 @@ impl AccountStateLog {
                     removed_at_ms,
                 } => {
                     let rank = (*removed_at_ms, entry.lamport_clock, entry.id);
-                    let replace = contact_ts
-                        .get(user_id)
-                        .map(|prev| rank >= *prev)
-                        .unwrap_or(true);
-                    if replace {
-                        contact_ts.insert(user_id.clone(), rank);
+                    if lww_wins(&mut contact_ts, user_id.clone(), rank) {
                         view.contacts.remove(user_id);
                     }
                 }
@@ -348,12 +333,7 @@ impl AccountStateLog {
                     joined_at_ms,
                 } => {
                     let rank = (*joined_at_ms, entry.lamport_clock, entry.id);
-                    let replace = channel_ts
-                        .get(conversation_id)
-                        .map(|prev| rank >= *prev)
-                        .unwrap_or(true);
-                    if replace {
-                        channel_ts.insert(conversation_id.clone(), rank);
+                    if lww_wins(&mut channel_ts, conversation_id.clone(), rank) {
                         view.channels.insert(conversation_id.clone(), name.clone());
                         let resolved_kind = kind
                             .or_else(|| conversation_id.channel_kind())
@@ -367,12 +347,7 @@ impl AccountStateLog {
                     left_at_ms,
                 } => {
                     let rank = (*left_at_ms, entry.lamport_clock, entry.id);
-                    let replace = channel_ts
-                        .get(conversation_id)
-                        .map(|prev| rank >= *prev)
-                        .unwrap_or(true);
-                    if replace {
-                        channel_ts.insert(conversation_id.clone(), rank);
+                    if lww_wins(&mut channel_ts, conversation_id.clone(), rank) {
                         view.channels.remove(conversation_id);
                         view.channel_kinds.remove(conversation_id);
                     }
@@ -383,12 +358,7 @@ impl AccountStateLog {
                     updated_at_ms,
                 } => {
                     let rank = (*updated_at_ms, entry.lamport_clock, entry.id);
-                    let replace = mute_ts
-                        .get(conversation_id)
-                        .map(|prev| rank >= *prev)
-                        .unwrap_or(true);
-                    if replace {
-                        mute_ts.insert(conversation_id.clone(), rank);
+                    if lww_wins(&mut mute_ts, conversation_id.clone(), rank) {
                         if *muted {
                             view.muted.insert(conversation_id.clone());
                         } else {
@@ -401,14 +371,13 @@ impl AccountStateLog {
                     head,
                     lamport_clock,
                 } => {
-                    let replace = view
+                    if view
                         .read_markers
                         .get(conversation_id)
-                        .map(|(prev_clock, prev_head)| {
+                        .is_none_or(|(prev_clock, prev_head)| {
                             (*lamport_clock, *head) > (*prev_clock, *prev_head)
                         })
-                        .unwrap_or(true);
-                    if replace {
+                    {
                         view.read_markers
                             .insert(conversation_id.clone(), (*lamport_clock, *head));
                     }
@@ -418,8 +387,7 @@ impl AccountStateLog {
                     updated_at_ms,
                 } => {
                     let rank = (*updated_at_ms, entry.lamport_clock, entry.id);
-                    let replace = display_name_ts.map(|prev| rank >= prev).unwrap_or(true);
-                    if replace {
+                    if display_name_ts.is_none_or(|prev| rank >= prev) {
                         display_name_ts = Some(rank);
                         view.display_name = Some(name.clone());
                     }
@@ -428,5 +396,66 @@ impl AccountStateLog {
         }
 
         view
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_state_crdt_and_encryption_roundtrip() {
+        let root = SigningKeypair::generate_ed25519();
+        let desktop = SigningKeypair::generate_ed25519();
+        let phone = SigningKeypair::generate_ed25519();
+        let mut chain = IdentityChain::create(&root, &desktop, "Desktop", 100).unwrap();
+        chain
+            .authorize_device(&desktop, &phone.public(), "Phone", 200)
+            .unwrap();
+
+        let account_key = UserId::derive_account_key(&root).unwrap();
+        let friend_id = UserId::from_root_keypair(&SigningKeypair::generate_ed25519());
+
+        let mut desktop_state = AccountStateLog::new();
+        let mut phone_state = AccountStateLog::new();
+
+        let e1 = desktop_state
+            .append_local(
+                &desktop,
+                1000,
+                AccountStateOp::UpsertContact(ContactRecord {
+                    user_id: friend_id.clone(),
+                    nickname: "Alice".into(),
+                    updated_at_ms: 1000,
+                    shared_secret: Some([7u8; 32]),
+                    hint_addrs: vec![],
+                }),
+            )
+            .unwrap();
+        let e2 = phone_state
+            .append_local(
+                &phone,
+                1500,
+                AccountStateOp::UpsertContact(ContactRecord {
+                    user_id: friend_id.clone(),
+                    nickname: "Alice (Mobile)".into(),
+                    updated_at_ms: 1500,
+                    shared_secret: Some([7u8; 32]),
+                    hint_addrs: vec![],
+                }),
+            )
+            .unwrap();
+
+        let encrypted = e1.encrypt(&account_key).unwrap();
+        let decrypted = encrypted.decrypt(&account_key).unwrap();
+        assert_eq!(decrypted, e1);
+
+        desktop_state.insert_verified(e2, &chain).unwrap();
+        phone_state.insert_verified(decrypted, &chain).unwrap();
+        assert_eq!(desktop_state.materialize(), phone_state.materialize());
+        assert_eq!(
+            desktop_state.materialize().contacts[&friend_id].nickname,
+            "Alice (Mobile)"
+        );
     }
 }

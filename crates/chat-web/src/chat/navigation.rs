@@ -37,7 +37,7 @@ impl Component for Navigation {
             <>
                 <div class="streuen-chat-navigation">
                     <a href="#" class="streuen-chat-nav-brand">
-                        { "Decentral Text" }
+                        { "Streuen" }
                     </a>
                     <button
                         class="streuen-chat-user-button"

@@ -20,7 +20,7 @@ use yew::prelude::*;
 
 use crate::{
     CallCommand, CallCommandSink, CallDataSource, CallWindowBackend, CallWindowConfig,
-    CallWindowError, CallWindowHandle, CallWindowTheme, RgbaColor,
+    CallWindowError, CallWindowHandle, CallWindowTheme, RgbaColor, format_participant_badges,
 };
 
 struct ActiveYewCallSession {
@@ -42,6 +42,13 @@ impl PartialEq for YewCallWindowSlot {
     }
 }
 
+type SessionSnapshot = (
+    CallWindowConfig,
+    Arc<dyn CallDataSource>,
+    Arc<dyn CallCommandSink>,
+    Arc<AtomicBool>,
+);
+
 impl YewCallWindowSlot {
     pub fn is_open(&self) -> bool {
         self.inner
@@ -52,14 +59,7 @@ impl YewCallWindowSlot {
             .unwrap_or(false)
     }
 
-    fn snapshot_session(
-        &self,
-    ) -> Option<(
-        CallWindowConfig,
-        Arc<dyn CallDataSource>,
-        Arc<dyn CallCommandSink>,
-        Arc<AtomicBool>,
-    )> {
+    fn snapshot_session(&self) -> Option<SessionSnapshot> {
         let guard = self.inner.lock().unwrap();
         let s = guard.as_ref()?;
         if !s.is_open.load(Ordering::SeqCst) {
@@ -385,12 +385,7 @@ impl Component for YewCallWindow {
                                 let name = self.resolve_name(&p.user_id);
                                 let speaking = p.speaking && !p.muted;
                                 let border_c = if speaking { t.success } else { t.border };
-                                let badges = format!(
-                                    "{}{}{}",
-                                    if p.muted { " 🔇" } else { "" },
-                                    if p.deafened { " 🔕" } else { "" },
-                                    if p.video_enabled { " 📹" } else { "" },
-                                );
+                                let badges = format_participant_badges(p);
                                 html! {
                                     <div style={format!("padding: 8px 10px; border-radius: 8px; background: {}; border: 1px solid {}; display: flex; justify-content: space-between; align-items: center; font-size: 13px;", css_rgba(t.surface_bg), css_rgba(border_c))}>
                                         <span>{ format!("● {name}") }</span>
@@ -536,7 +531,8 @@ fn css_rgba(c: RgbaColor) -> String {
     format!("rgba({}, {}, {}, {:.3})", c.r, c.g, c.b, alpha)
 }
 
-fn blit_rgb_to_canvas(canvas: &HtmlCanvasElement, frame: &VideoFrame) {
+/// Blit an RGB24 [`VideoFrame`] onto an HTML5 `<canvas>` element.
+pub fn blit_rgb_to_canvas(canvas: &HtmlCanvasElement, frame: &VideoFrame) {
     if !frame.is_valid() {
         return;
     }
@@ -550,10 +546,10 @@ fn blit_rgb_to_canvas(canvas: &HtmlCanvasElement, frame: &VideoFrame) {
     };
     let pixel_count = (frame.width as usize) * (frame.height as usize);
     let mut rgba = Vec::with_capacity(pixel_count * 4);
-    for chunk in frame.rgb.chunks_exact(3) {
-        rgba.push(chunk[0]);
-        rgba.push(chunk[1]);
-        rgba.push(chunk[2]);
+    for &[r, g, b] in frame.rgb.as_chunks::<3>().0 {
+        rgba.push(r);
+        rgba.push(g);
+        rgba.push(b);
         rgba.push(255);
     }
     if let Ok(img) = ImageData::new_with_u8_clamped_array_and_sh(

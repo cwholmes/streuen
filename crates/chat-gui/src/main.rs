@@ -2,18 +2,19 @@
 fn main() -> color_eyre::Result<()> {
     use std::sync::Arc;
 
-    use gpui::{App, Bounds, Focusable, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
+    use gpui::{
+        App, Bounds, Focusable, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size,
+    };
     use streuen_chat_gui::{
         app::{StreuenApp, bind_app_keys},
-        config::ProjectConfig,
-        logging,
+        config::{ProjectConfig, initialize_logging},
         text_input::bind_text_input_keys,
     };
 
     color_eyre::install()?;
 
     let project_config = Arc::new(ProjectConfig::new()?);
-    logging::initialize_logging(&project_config)?;
+    initialize_logging(&project_config)?;
 
     let tokio_rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()

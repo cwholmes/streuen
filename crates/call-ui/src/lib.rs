@@ -1,10 +1,14 @@
-//! Framework-agnostic abstraction for voice/video call windows, paired with an optional
-//! GPU-accelerated GPUI implementation (enabled via the `gpui` Cargo feature).
+//! Framework-agnostic abstraction for voice/video call windows, paired with optional
+//! GPU-accelerated GPUI (`gpui` feature) and browser Yew (`yew` feature on `wasm32`) backends.
 //!
-//! Frontends such as `streuen-chat-cli` (terminal TUI) and `streuen-chat-gui` (desktop app)
-//! use [`CallWindowBackend`], [`CallWindowController`], [`CallDataSource`], and
-//! [`CallCommandSink`] to pop out active voice/video calls into a dedicated window without
-//! coupling core call orchestration to any specific windowing toolkit.
+//! Frontends across every platform share [`CallWindowBackend`], [`CallWindowController`],
+//! [`CallDataSource`], and [`CallCommandSink`]:
+//! - `streuen-chat-gui` (native desktop) uses `gpui::GpuiEmbeddedBackend` for a secondary OS window.
+//! - `streuen-chat-gui` (`wasm32`) / `streuen-chat-web` (`gpui-ui`) uses `gpui::GpuiOverlayBackend`
+//!   for an in-window floating call overlay.
+//! - `streuen-chat-cli` (Ratatui TUI) uses `gpui::GpuiStandaloneHost` + `GpuiStandaloneBackend`
+//!   to lazily open a native GPUI call window on demand.
+//! - `streuen-chat-web` (`yew-ui`) uses `yew::YewCallWindowBackend` + `<YewCallWindow />`.
 
 #[cfg(feature = "gpui")]
 pub mod gpui;
@@ -17,9 +21,49 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-use streuen_chat::{ActiveCallSnapshot, CallReadHandle, VideoFrame};
+use streuen_chat::{ActiveCallSnapshot, CallParticipant, CallReadHandle, VideoFrame};
 use streuen_storage::UserId;
 use thiserror::Error;
+
+/// Format a concise live telemetry line for an active call (audio engine, TX/RX counters, relay stats).
+pub fn format_call_telemetry(call: &ActiveCallSnapshot) -> String {
+    if call.relayed_tx_packets > 0 || call.relayed_rx_packets > 0 {
+        format!(
+            "Audio: {} · TX/RX Audio {}/{} · Video {}/{} · Relay TX/RX {}/{}",
+            call.audio_engine_status,
+            call.tx_audio_packets,
+            call.rx_audio_packets,
+            call.tx_video_frames,
+            call.rx_video_frames,
+            call.relayed_tx_packets,
+            call.relayed_rx_packets
+        )
+    } else {
+        format!(
+            "Audio: {} · TX/RX Audio {}/{} · Video {}/{}",
+            call.audio_engine_status,
+            call.tx_audio_packets,
+            call.rx_audio_packets,
+            call.tx_video_frames,
+            call.rx_video_frames
+        )
+    }
+}
+
+/// Format compact mute / deafen / video status badges for a call participant.
+pub fn format_participant_badges(participant: &CallParticipant) -> String {
+    let mut badges = String::new();
+    if participant.muted {
+        badges.push_str("🔇 ");
+    }
+    if participant.deafened {
+        badges.push_str("🔕 ");
+    }
+    if participant.video_enabled {
+        badges.push('📹');
+    }
+    badges.trim_end().to_string()
+}
 
 /// Active call metadata paired with monotonic video frame generation counters.
 ///
@@ -298,10 +342,6 @@ pub trait CallWindowHandle: Send + Sync {
 }
 
 /// Core UI-toolkit abstraction for setting up and launching a popped-out voice/video call window.
-///
-/// Implement this trait for a specific GUI framework (e.g., [`gpui::GpuiEmbeddedBackend`] for
-/// apps already running a GPUI loop, [`gpui::GpuiStandaloneBackend`] for non-GPUI processes like
-/// the CLI, or [`MockCallWindowBackend`] for headless testing).
 pub trait CallWindowBackend {
     /// Backend-specific UI context required to open a window (e.g., `&'a mut gpui::App` when
     /// embedded in an existing GPUI application, or `()` for a standalone/remote host).
@@ -397,10 +437,7 @@ impl<B: CallWindowBackend> CallWindowController<B> {
 
     /// Returns `true` if a popped-out call window is currently open.
     pub fn is_open(&self) -> bool {
-        self.active_window
-            .as_ref()
-            .map(|h| h.is_open())
-            .unwrap_or(false)
+        self.active_window.as_ref().is_some_and(|h| h.is_open())
     }
 
     /// Pop out the active call to a window, or focus the existing window if already popped out.
@@ -545,7 +582,12 @@ pub struct MockCallWindowBackend {
 impl MockCallWindowBackend {
     pub fn new() -> (Self, Arc<MockCallWindowState>) {
         let state = Arc::new(MockCallWindowState::default());
-        (Self { state: state.clone() }, state)
+        (
+            Self {
+                state: state.clone(),
+            },
+            state,
+        )
     }
 }
 
@@ -598,14 +640,45 @@ impl CallWindowBackend for MockCallWindowBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use streuen_chat::ChatApp;
+    use streuen_chat::{
+        ChatApp, MediaStreamSinks, NetworkBackend, NetworkConfig, NetworkError, NetworkHandle,
+        StartedNetwork, TransportCommand,
+    };
     use streuen_storage::{ChannelKind, MemoryStorage};
+
+    struct NoopNetworkHandle;
+    impl NetworkHandle for NoopNetworkHandle {
+        fn send(&self, _command: TransportCommand) {}
+    }
+
+    struct NoopNetworkBackend;
+    impl NetworkBackend for NoopNetworkBackend {
+        fn name(&self) -> &'static str {
+            "noop-test"
+        }
+
+        fn start(
+            self: Box<Self>,
+            _config: NetworkConfig,
+            _media_sinks: MediaStreamSinks,
+        ) -> Result<StartedNetwork, NetworkError> {
+            let (_tx, rx) = futures_channel::mpsc::unbounded();
+            Ok(StartedNetwork {
+                handle: Arc::new(NoopNetworkHandle),
+                events: rx,
+            })
+        }
+    }
 
     #[tokio::test]
     async fn controller_pop_out_focus_theme_commands_and_auto_dock() {
-        let mut chat =
-            ChatApp::with_storage("Cody".into(), "Test".into(), Box::new(MemoryStorage::new()))
-                .unwrap();
+        let mut chat = ChatApp::with_storage_and_backend(
+            "Cody".into(),
+            "Test".into(),
+            Box::new(MemoryStorage::new()),
+            Box::new(NoopNetworkBackend),
+        )
+        .unwrap();
         let (video_id, _) = chat
             .create_channel_with_kind("standup".into(), ChannelKind::Video)
             .unwrap();
@@ -635,21 +708,23 @@ mod tests {
         ));
         assert!(!controller.is_open());
 
-        // 2. Join video call, push a video frame, then pop out!
+        // 2. Join video call, push a video frame, then pop out.
         let snap = chat.join_call(video_id).unwrap();
         let frame = streuen_chat::media::generate_test_pattern_frame(32, 24, 1, 50, false);
         chat.push_external_video_frame(frame.clone());
 
         let reader: Arc<dyn CallDataSource> = Arc::new(chat.call_read_handle());
-        let cfg = CallWindowConfig::for_call(&snap, CallWindowTheme::dark_default(), "Dock to App");
+        let cfg =
+            CallWindowConfig::for_call(&snap, CallWindowTheme::dark_default(), "Dock to App");
         assert_eq!(
-            controller.pop_out((), cfg.clone(), reader.clone(), sink.clone()).unwrap(),
+            controller
+                .pop_out((), cfg.clone(), reader.clone(), sink.clone())
+                .unwrap(),
             PopOutOutcome::Opened
         );
         assert!(controller.is_open());
         assert_eq!(mock_state.open_count.load(Ordering::SeqCst), 1);
 
-        // Verify the call window data source can observe the video frame & participant name.
         let ds = mock_state.last_data_source.lock().unwrap().clone().unwrap();
         let light = ds.active_call_light().unwrap();
         assert_eq!(light.snapshot.channel_name, "standup");
@@ -659,9 +734,7 @@ mod tests {
 
         // 3. Popping out again focuses the existing window instead of opening a duplicate.
         assert_eq!(
-            controller
-                .pop_out((), cfg, reader.clone(), sink.clone())
-                .unwrap(),
+            controller.pop_out((), cfg, reader, sink).unwrap(),
             PopOutOutcome::FocusedExisting
         );
         assert_eq!(mock_state.open_count.load(Ordering::SeqCst), 1);

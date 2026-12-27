@@ -1,6 +1,8 @@
+//! Shareable Contact & Pairing tickets and privacy-preserving rotating discovery tokens.
+
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use streuen_storage::{PeerId, UserId};
 
@@ -9,6 +11,22 @@ use crate::network::NetworkAddr;
 
 pub const CONTACT_TICKET_PREFIX: &str = "streuen://contact/";
 pub const PAIRING_TICKET_PREFIX: &str = "streuen://pair/";
+
+fn encode_ticket<T: Serialize>(prefix: &str, ticket: &T) -> Result<String, ChatAppError> {
+    let json = serde_json::to_vec(ticket)?;
+    Ok(format!("{prefix}{}", URL_SAFE_NO_PAD.encode(json)))
+}
+
+fn decode_ticket<T: DeserializeOwned>(prefix: &str, input: &str) -> Result<T, ChatAppError> {
+    let encoded = input
+        .trim()
+        .strip_prefix(prefix)
+        .ok_or_else(|| ChatAppError::TicketError(format!("missing {prefix} prefix")))?;
+    let bytes = URL_SAFE_NO_PAD
+        .decode(encoded)
+        .map_err(|e| ChatAppError::TicketError(e.to_string()))?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
 
 /// Shareable invite/contact ticket (suitable for copy/paste links or QR codes).
 ///
@@ -43,20 +61,11 @@ impl ContactTicket {
     }
 
     pub fn encode(&self) -> Result<String, ChatAppError> {
-        let json = serde_json::to_vec(self)?;
-        Ok(format!("{CONTACT_TICKET_PREFIX}{}", URL_SAFE_NO_PAD.encode(json)))
+        encode_ticket(CONTACT_TICKET_PREFIX, self)
     }
 
     pub fn decode(input: &str) -> Result<Self, ChatAppError> {
-        let trimmed = input.trim();
-        let encoded = trimmed.strip_prefix(CONTACT_TICKET_PREFIX).ok_or_else(|| {
-            ChatAppError::TicketError("missing streuen://contact/ prefix".into())
-        })?;
-        let bytes = URL_SAFE_NO_PAD
-            .decode(encoded)
-            .map_err(|e| ChatAppError::TicketError(e.to_string()))?;
-        let ticket: Self = serde_json::from_slice(&bytes)?;
-        Ok(ticket)
+        decode_ticket(CONTACT_TICKET_PREFIX, input)
     }
 
     /// Derive a deterministic 32-byte shared secret from the ticket's invite secret and both `UserId`s.
@@ -97,20 +106,11 @@ impl PairingTicket {
     }
 
     pub fn encode(&self) -> Result<String, ChatAppError> {
-        let json = serde_json::to_vec(self)?;
-        Ok(format!("{PAIRING_TICKET_PREFIX}{}", URL_SAFE_NO_PAD.encode(json)))
+        encode_ticket(PAIRING_TICKET_PREFIX, self)
     }
 
     pub fn decode(input: &str) -> Result<Self, ChatAppError> {
-        let trimmed = input.trim();
-        let encoded = trimmed.strip_prefix(PAIRING_TICKET_PREFIX).ok_or_else(|| {
-            ChatAppError::TicketError("missing streuen://pair/ prefix".into())
-        })?;
-        let bytes = URL_SAFE_NO_PAD
-            .decode(encoded)
-            .map_err(|e| ChatAppError::TicketError(e.to_string()))?;
-        let ticket: Self = serde_json::from_slice(&bytes)?;
-        Ok(ticket)
+        decode_ticket(PAIRING_TICKET_PREFIX, input)
     }
 }
 
@@ -159,4 +159,53 @@ pub fn derive_kad_provider_key(shared_secret: &[u8; 32], day: u64) -> Vec<u8> {
     hasher.update(shared_secret);
     hasher.update(day.to_be_bytes());
     hasher.finalize().to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use streuen_storage::SigningKeypair;
+
+    use super::*;
+
+    #[test]
+    fn contact_and_pairing_ticket_roundtrip() {
+        let root = SigningKeypair::generate_ed25519();
+        let dev = SigningKeypair::generate_ed25519();
+        let uid = UserId::from_root_keypair(&root);
+        let peer = dev.public().to_peer_id();
+        let addr: NetworkAddr = "/ip4/127.0.0.1/tcp/4001".parse().unwrap();
+
+        let contact = ContactTicket::new(uid.clone(), peer, "Alice".into(), vec![addr.clone()])
+            .unwrap();
+        let encoded_c = contact.encode().unwrap();
+        assert!(encoded_c.starts_with(CONTACT_TICKET_PREFIX));
+        assert_eq!(ContactTicket::decode(&encoded_c).unwrap(), contact);
+
+        let pairing = PairingTicket::new(uid, peer, vec![addr], 60_000).unwrap();
+        let encoded_p = pairing.encode().unwrap();
+        assert!(encoded_p.starts_with(PAIRING_TICKET_PREFIX));
+        assert_eq!(PairingTicket::decode(&encoded_p).unwrap(), pairing);
+    }
+
+    #[test]
+    fn private_rotating_rendezvous_topic_is_symmetric_and_rotates_daily() {
+        let alice = UserId::from_root_keypair(&SigningKeypair::generate_ed25519());
+        let bob = UserId::from_root_keypair(&SigningKeypair::generate_ed25519());
+        let invite_secret = [9u8; 16];
+
+        let s_ab = derive_contact_shared_secret(&invite_secret, &alice, &bob);
+        let s_ba = derive_contact_shared_secret(&invite_secret, &bob, &alice);
+        assert_eq!(s_ab, s_ba);
+
+        let day1 = epoch_day(1_700_000_000_000);
+        let day2 = day1 + 1;
+        assert_eq!(
+            derive_rendezvous_namespace(&s_ab, day1),
+            derive_rendezvous_namespace(&s_ba, day1)
+        );
+        assert_ne!(
+            derive_rendezvous_namespace(&s_ab, day1),
+            derive_rendezvous_namespace(&s_ab, day2)
+        );
+    }
 }

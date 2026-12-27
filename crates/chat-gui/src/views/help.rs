@@ -107,6 +107,10 @@ impl StreuenApp {
                                 "Ctrl + O / Cmd + Shift + O",
                                 "Pop Out Active Call to Window",
                             ))
+                            .child(shortcut_row(
+                                "Ctrl + Shift + O",
+                                "Dock Popped-Out Call Window",
+                            ))
                             .child(shortcut_row("Ctrl + X", "Drop / Leave Active Call")),
                     )
                     // Right column: Text Editing & Storage / Security

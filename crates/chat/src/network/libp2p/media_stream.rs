@@ -1,7 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
-use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll};
 
 use futures::future;
 use futures_channel::mpsc::UnboundedSender;
@@ -13,9 +12,10 @@ use libp2p::swarm::{
 };
 use libp2p::{Multiaddr, PeerId as Libp2pPeerId, Stream, StreamProtocol};
 
+use super::from_libp2p_peer_id;
+use super::waker_queue::WakerQueue;
 use crate::call::MediaLane;
 use crate::network::MediaStreamLifecycle;
-use crate::network::libp2p::from_libp2p_peer_id;
 
 /// Persistent binary media stream protocol for low-latency voice.
 pub const MEDIA_AUDIO_PROTOCOL: StreamProtocol = StreamProtocol::new("/streuen/media-audio/0.1.0");
@@ -85,8 +85,7 @@ impl OutboundUpgrade<Stream> for MediaOutboundUpgrade {
 /// outbound `/streuen/media-audio/0.1.0` or `/streuen/media-video/0.1.0` substreams.
 #[derive(Clone, Default)]
 pub struct MediaStreamOpener {
-    queue: Arc<Mutex<VecDeque<(Libp2pPeerId, MediaLane)>>>,
-    waker: Arc<Mutex<Option<Waker>>>,
+    queue: WakerQueue<(Libp2pPeerId, MediaLane)>,
 }
 
 impl MediaStreamOpener {
@@ -95,11 +94,7 @@ impl MediaStreamOpener {
     }
 
     pub fn request_outbound(&self, peer_id: Libp2pPeerId, lane: MediaLane) {
-        self.queue.lock().unwrap().push_back((peer_id, lane));
-        let waker = self.waker.lock().unwrap().take();
-        if let Some(waker) = waker {
-            waker.wake();
-        }
+        self.queue.push((peer_id, lane));
     }
 }
 
@@ -369,9 +364,8 @@ impl NetworkBehaviour for MediaStreamBehaviour {
         cx: &mut Context<'_>,
     ) -> Poll<ToSwarm<Self::ToSwarm, THandlerInEvent<Self>>> {
         loop {
-            let next_req = self.opener.queue.lock().unwrap().pop_front();
-            match next_req {
-                Some((peer_id, lane)) => {
+            match self.opener.queue.poll_pop(cx) {
+                Poll::Ready((peer_id, lane)) => {
                     if self.connected_peers.get(&peer_id).copied().unwrap_or(0) > 0 {
                         return Poll::Ready(ToSwarm::NotifyHandler {
                             peer_id,
@@ -389,10 +383,7 @@ impl NetworkBehaviour for MediaStreamBehaviour {
                             });
                     }
                 }
-                None => {
-                    *self.opener.waker.lock().unwrap() = Some(cx.waker().clone());
-                    return Poll::Pending;
-                }
+                Poll::Pending => return Poll::Pending,
             }
         }
     }

@@ -4,6 +4,9 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::{ConversationKey, ConversationKeyRing, PqSigningKeypair};
+use crate::dag_util::{
+    DagNode, collect_dag_nodes, insert_dag_node, missing_dag_hashes, next_parents_and_clock,
+};
 use crate::error::StorageError;
 use crate::hash::ContentHash;
 use crate::identity::{IdentityChain, PeerId, SigningKeypair, UserId};
@@ -72,7 +75,7 @@ impl fmt::Display for ConversationId {
     }
 }
 
-/// Payload stored inside a `MessageBlock`.
+/// Payload stored inside a [`MessageBlock`].
 ///
 /// For end-to-end encrypted messaging, `Text`, `Edit`, and `Reaction` payloads are wrapped in
 /// `MessagePayload::Encrypted` (AES-256-GCM with per-message HKDF-SHA512 keys and bound AAD)
@@ -150,6 +153,20 @@ pub struct MessageBlock {
     pub pq_signature: Option<Vec<u8>>,
 }
 
+impl DagNode for MessageBlock {
+    fn node_id(&self) -> ContentHash {
+        self.id
+    }
+
+    fn node_parents(&self) -> &[ContentHash] {
+        &self.parents
+    }
+
+    fn node_lamport_clock(&self) -> u64 {
+        self.lamport_clock
+    }
+}
+
 impl MessageBlock {
     fn compute_aad(
         conversation_id: &ConversationId,
@@ -219,10 +236,7 @@ impl MessageBlock {
         let canonical = serde_json::to_vec(&body)?;
         let id = ContentHash::digest(&canonical);
         let signature = device_keypair.sign(&canonical)?;
-        let pq_signature = match pq_signing_keypair {
-            Some(pq) => Some(pq.sign(&canonical)?),
-            None => None,
-        };
+        let pq_signature = pq_signing_keypair.map(|pq| pq.sign(&canonical)).transpose()?;
 
         Ok(Self {
             id,
@@ -353,27 +367,24 @@ impl MessageBlock {
             });
         }
 
-        let device_pub = author_chain
-            .device_public_key(&self.author_device)
+        // Single-pass verification of the author's identity chain to fetch classical & PQ keys.
+        let device = author_chain
+            .authorized_device(&self.author_device)
             .ok_or_else(|| StorageError::UnauthorizedDevice(self.author_device.to_base58()))?;
+        let device_pub = device.public_key()?;
 
         if !device_pub.verify(&canonical, &self.signature) {
             return Err(StorageError::InvalidSignature);
         }
 
-        if let Some(pq_pub) = author_chain.device_pq_signing_key(&self.author_device) {
+        if let Some(pq_pub) = device.pq_signing_public_key.as_ref() {
             if let Some(pq_sig) = self.pq_signature.as_deref() {
                 pq_pub.verify(&canonical, pq_sig)?;
             } else {
                 // Require ML-DSA-65 signature on all blocks from native PQ accounts and on all
                 // blocks authored at or after a legacy device's PQ key upgrade timestamp.
                 let legacy_pre_upgrade = author_chain.root_pq_signing_public_key.is_none()
-                    && author_chain
-                        .active_devices()
-                        .into_iter()
-                        .find(|d| d.peer_id == self.author_device)
-                        .map(|d| self.timestamp_ms < d.authorized_at_ms)
-                        .unwrap_or(false);
+                    && self.timestamp_ms < device.authorized_at_ms;
                 if !legacy_pre_upgrade {
                     return Err(StorageError::InvalidSignature);
                 }
@@ -413,17 +424,6 @@ impl ConversationLog {
         }
     }
 
-    fn next_parents_and_clock(&self) -> (Vec<ContentHash>, u64) {
-        let parents: Vec<ContentHash> = self.heads.iter().copied().collect();
-        let max_parent_clock = parents
-            .iter()
-            .filter_map(|h| self.blocks.get(h))
-            .map(|b| b.lamport_clock)
-            .max()
-            .unwrap_or(0);
-        (parents, max_parent_clock + 1)
-    }
-
     /// Append a locally authored block pointing to all current DAG heads (merging concurrent forks).
     pub fn append_local(
         &mut self,
@@ -444,7 +444,7 @@ impl ConversationLog {
         timestamp_ms: u64,
         payload: MessagePayload,
     ) -> Result<MessageBlock, StorageError> {
-        let (parents, lamport_clock) = self.next_parents_and_clock();
+        let (parents, lamport_clock) = next_parents_and_clock(&self.blocks, &self.heads);
         let block = MessageBlock::new_hybrid_signed(
             self.conversation_id.clone(),
             parents,
@@ -455,7 +455,7 @@ impl ConversationLog {
             timestamp_ms,
             payload,
         )?;
-        self.insert_unchecked(block.clone());
+        insert_dag_node(&mut self.blocks, &mut self.heads, block.clone());
         Ok(block)
     }
 
@@ -470,7 +470,7 @@ impl ConversationLog {
         timestamp_ms: u64,
         inner_payload: &MessagePayload,
     ) -> Result<MessageBlock, StorageError> {
-        let (parents, lamport_clock) = self.next_parents_and_clock();
+        let (parents, lamport_clock) = next_parents_and_clock(&self.blocks, &self.heads);
         let block = MessageBlock::new_encrypted_signed(
             self.conversation_id.clone(),
             parents,
@@ -482,7 +482,7 @@ impl ConversationLog {
             timestamp_ms,
             inner_payload,
         )?;
-        self.insert_unchecked(block.clone());
+        insert_dag_node(&mut self.blocks, &mut self.heads, block.clone());
         Ok(block)
     }
 
@@ -502,26 +502,8 @@ impl ConversationLog {
             return Ok(false);
         }
         block.verify(author_chain)?;
-        self.insert_unchecked(block);
+        insert_dag_node(&mut self.blocks, &mut self.heads, block);
         Ok(true)
-    }
-
-    fn insert_unchecked(&mut self, block: MessageBlock) {
-        let id = block.id;
-        let parents = block.parents.clone();
-        self.blocks.insert(id, block);
-
-        for parent in &parents {
-            self.heads.remove(parent);
-        }
-
-        let already_referenced = self
-            .blocks
-            .values()
-            .any(|b| b.parents.iter().any(|p| *p == id));
-        if !already_referenced {
-            self.heads.insert(id);
-        }
     }
 
     pub fn heads(&self) -> Vec<ContentHash> {
@@ -541,29 +523,14 @@ impl ConversationLog {
     }
 
     pub fn missing_hashes(&self, remote_heads: &[ContentHash]) -> Vec<ContentHash> {
-        let mut missing = BTreeSet::new();
-        for h in remote_heads {
-            if !self.blocks.contains_key(h) {
-                missing.insert(*h);
-            }
-        }
-        for block in self.blocks.values() {
-            for p in &block.parents {
-                if !self.blocks.contains_key(p) {
-                    missing.insert(*p);
-                }
-            }
-        }
-        missing.into_iter().collect()
+        missing_dag_hashes(&self.blocks, remote_heads)
     }
 
     pub fn blocks_for_hashes(&self, wanted: &[ContentHash]) -> Vec<MessageBlock> {
-        wanted
-            .iter()
-            .filter_map(|h| self.blocks.get(h).cloned())
-            .collect()
+        collect_dag_nodes(&self.blocks, wanted)
     }
 
+    /// Return all unique participant `UserId`s referenced by blocks in this conversation.
     pub fn participants(&self) -> Vec<UserId> {
         let mut set = BTreeSet::new();
         for block in self.blocks.values() {
@@ -583,6 +550,7 @@ impl ConversationLog {
         set.into_iter().collect()
     }
 
+    /// Return the earliest declared channel title from `Genesis` or `InviteMember` blocks.
     pub fn title(&self) -> Option<String> {
         for block in self.ordered_blocks() {
             match &block.payload {
@@ -596,6 +564,7 @@ impl ConversationLog {
         None
     }
 
+    /// Return the channel kind declared in `Genesis`/`InviteMember`, falling back to ID prefix.
     pub fn channel_kind(&self) -> ChannelKind {
         for block in self.ordered_blocks() {
             match &block.payload {
@@ -615,6 +584,7 @@ impl ConversationLog {
             .unwrap_or(ChannelKind::Text)
     }
 
+    /// Return all blocks in deterministic topological order (Kahn's algorithm ordered by `(lamport_clock, id)`).
     pub fn ordered_blocks(&self) -> Vec<&MessageBlock> {
         let mut in_degree: BTreeMap<ContentHash, usize> = BTreeMap::new();
         let mut children: BTreeMap<ContentHash, Vec<ContentHash>> = BTreeMap::new();
@@ -633,8 +603,7 @@ impl ConversationLog {
         let mut ready: BTreeSet<(u64, ContentHash)> = BTreeSet::new();
         for (id, &deg) in &in_degree {
             if deg == 0 {
-                let clock = self.blocks[id].lamport_clock;
-                ready.insert((clock, *id));
+                ready.insert((self.blocks[id].lamport_clock, *id));
             }
         }
 
@@ -647,8 +616,7 @@ impl ConversationLog {
                     if let Some(deg) = in_degree.get_mut(child_id) {
                         *deg -= 1;
                         if *deg == 0 {
-                            let child_clock = self.blocks[child_id].lamport_clock;
-                            ready.insert((child_clock, *child_id));
+                            ready.insert((self.blocks[child_id].lamport_clock, *child_id));
                         }
                     }
                 }
@@ -656,5 +624,89 @@ impl ConversationLog {
         }
 
         ordered
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merkle_dag_handles_concurrent_offline_forks_and_sync() {
+        let alice_root = SigningKeypair::generate_ed25519();
+        let alice_dev = SigningKeypair::generate_ed25519();
+        let alice_chain = IdentityChain::create(&alice_root, &alice_dev, "Alice-PC", 100).unwrap();
+
+        let bob_root = SigningKeypair::generate_ed25519();
+        let bob_dev = SigningKeypair::generate_ed25519();
+        let bob_chain = IdentityChain::create(&bob_root, &bob_dev, "Bob-Phone", 100).unwrap();
+
+        let conv_id = ConversationId::direct(&alice_chain.user_id, &bob_chain.user_id);
+        let mut alice_log = ConversationLog::new(conv_id.clone());
+        let mut bob_log = ConversationLog::new(conv_id);
+
+        let b0 = alice_log
+            .append_local(
+                alice_chain.user_id.clone(),
+                &alice_dev,
+                1000,
+                MessagePayload::Text {
+                    body: "Hey Bob!".into(),
+                },
+            )
+            .unwrap();
+        assert!(bob_log.insert_verified(b0, &alice_chain).unwrap());
+
+        let b1_alice = alice_log
+            .append_local(
+                alice_chain.user_id.clone(),
+                &alice_dev,
+                2000,
+                MessagePayload::Text {
+                    body: "Are you free tonight?".into(),
+                },
+            )
+            .unwrap();
+        let b1_bob = bob_log
+            .append_local(
+                bob_chain.user_id.clone(),
+                &bob_dev,
+                2001,
+                MessagePayload::Text {
+                    body: "Hey Alice, just got back!".into(),
+                },
+            )
+            .unwrap();
+
+        let missing_for_alice = alice_log.missing_hashes(&bob_log.heads());
+        assert_eq!(missing_for_alice, vec![b1_bob.id]);
+        for block in bob_log.blocks_for_hashes(&missing_for_alice) {
+            assert!(alice_log.insert_verified(block, &bob_chain).unwrap());
+        }
+
+        let missing_for_bob = bob_log.missing_hashes(&alice_log.heads());
+        assert_eq!(missing_for_bob, vec![b1_alice.id]);
+        for block in alice_log.blocks_for_hashes(&missing_for_bob) {
+            assert!(bob_log.insert_verified(block, &alice_chain).unwrap());
+        }
+
+        assert_eq!(alice_log.heads().len(), 2);
+        assert_eq!(bob_log.heads().len(), 2);
+        let alice_order: Vec<ContentHash> = alice_log.ordered_blocks().iter().map(|b| b.id).collect();
+        let bob_order: Vec<ContentHash> = bob_log.ordered_blocks().iter().map(|b| b.id).collect();
+        assert_eq!(alice_order, bob_order);
+
+        let b2_merge = alice_log
+            .append_local(
+                alice_chain.user_id.clone(),
+                &alice_dev,
+                3000,
+                MessagePayload::Text {
+                    body: "Awesome, see you at 7!".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(b2_merge.parents.len(), 2);
+        assert_eq!(alice_log.heads(), vec![b2_merge.id]);
     }
 }

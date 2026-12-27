@@ -8,6 +8,10 @@ edition.workspace = true
 default = ["libp2p-backend"]
 # Default (and currently only) production networking backend powered by rust-libp2p.
 libp2p-backend = ["dep:libp2p"]
+# Shared native client config + size-bounded rotating file logging for desktop/CLI frontends.
+client-runtime = ["dep:directories", "dep:tracing-error", "dep:tracing-subscriber"]
+# Shared browser WebAudio + MediaDevices helpers for WASM frontends.
+web-media = ["dep:js-sys", "dep:web-sys"]
 
 [dependencies]
 base64 = { workspace = true }
@@ -25,7 +29,10 @@ tracing = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cpal = { workspace = true }
+directories = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["full"] }
+tracing-error = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"], optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies.libp2p]
 workspace = true
@@ -59,8 +66,27 @@ features = [
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { workspace = true, features = ["wasm_js"] }
+js-sys = { workspace = true, optional = true }
 wasm-bindgen = { workspace = true }
 wasm-bindgen-futures = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies.web-sys]
+workspace = true
+optional = true
+features = [
+    "AudioBuffer",
+    "AudioBufferSourceNode",
+    "AudioContext",
+    "AudioDestinationNode",
+    "AudioNode",
+    "AudioParam",
+    "GainNode",
+    "MediaDeviceInfo",
+    "MediaDeviceKind",
+    "MediaDevices",
+    "Navigator",
+    "Window",
+]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies.libp2p]
 workspace = true
@@ -82,8 +108,6 @@ features = [
     "relay",
     "rendezvous",
     "autonat",
-    "upnp",
-    "mdns",
     "noise",
     "yamux",
     "serde",

@@ -1,46 +1,29 @@
 # `streuen-chat-gui` (`crates/chat-gui`)
 
-Native desktop peer-to-peer chat application for Streuen, built with [GPUI](https://www.gpui.rs/) (GPU-accelerated Rust UI framework) and [Tokio](https://tokio.rs/).
-
-`streuen-chat-gui` provides full feature parity with [`streuen-chat-cli`](../chat-cli/) — including post-quantum end-to-end encrypted direct messages, decentralized Text/Voice/Video channels, multi-device pairing, live audio/video device testing, and Merkle DAG history sync — inside a clean native desktop experience with customizable **Light** and **Dark** themes.
+GPU-accelerated peer-to-peer chat, voice, and video client built with [GPUI](https://www.gpui.rs/), compiling for both **native desktop** (Tokio + persistent `FileStorage`) and **WebAssembly** (WebGPU/WebGL2 via `gpui_platform_web`).
 
 ## Build & Run
 
-From the repository root:
-
 ```sh
-# Build
-cargo build --bin streuen-chat-gui
-
-# Run
+# Native desktop
 cargo run --bin streuen-chat-gui
+
+# Check WebAssembly target (also hosted via crates/chat-web --features gpui-ui)
+RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo check -p streuen-chat-gui --target wasm32-unknown-unknown
 ```
 
-## Features
+## Module Structure
 
-- **Customizable Theme & Colors:**
-  - Instant **Light / Dark** toggle right in the navigation rail (or `Cmd/Ctrl + Shift + T`).
-  - **Settings → Appearance & Theme**: pick **Light** or **Dark** mode, 6 accent color presets (*Ocean*, *Indigo*, *Emerald*, *Amber*, *Rose*, *Violet*), and 4 surface palettes (*Neutral*, *Warm*, *Cool*, *High Contrast*). Preferences are persisted automatically in `gui_theme.json`.
-- **Home (`Cmd/Ctrl + 1`):** Node dashboard displaying Display Name, Root `UserId`, Device `PeerId`, linked devices, connected peers, DM/channel counts, encryption status, and quick actions.
-- **Direct Messages (`Cmd/Ctrl + 2`):** Contact sidebar with live online/offline indicators, scrollable Merkle DAG message feed, Add Contact modal (Contact Ticket, `Multiaddr`, `PeerId`, or `UserId`), Channel Invite picker, and contact removal.
-- **Channels & Calls (`Cmd/Ctrl + 3`):** Unified Text (`#`), Voice (`🔊`), and Video (`📹`) channels, Create Channel modal, Invite DM Contact picker, toggleable Members sidebar, and live **Call Stage** with GPU-rendered video feeds, per-participant VU level meters, and Mute/Deafen/Camera/Drop controls.
-- **Global Active Call Bar:** Persistent top call bar visible across every tab when in a call, with global controls (`Ctrl+U` Mute, `Ctrl+F` Deafen, `Ctrl+Shift+V` Camera, `Ctrl+X` Drop).
-- **Settings (`Cmd/Ctrl + 4`):**
-  - **Appearance & Theme** — Light/Dark mode, accent colors, and surface palettes.
-  - **Identity & Network** — Copy Contact Ticket / PeerId / UserId, generate & copy Device Pairing Ticket, Connect/Pair modal, and Display Name editor.
-  - **Audio & Video Devices** — OS device enumeration, live Mic + Loopback VU meter test, Speaker test chime, live GPU Camera preview, and full configuration of all 18 audio/video/DSP parameters.
-- **Help (`Cmd/Ctrl + 5`):** Built-in reference for keyboard shortcuts and environment configuration.
+- **`src/app/`** — `StreuenApp` state & initialization (`mod.rs`), 60 Hz event/media polling (`sync.rs`), modal workflows (`modals.rs`), identity/contact/channel/theme actions (`actions.rs`), and call/media controls (`calls.rs`).
+- **`src/views/`** — Root `Render` (`mod.rs`), navigation rail / global call bar / status bar (`chrome.rs`), shared Merkle DAG feed (`message_feed.rs`), styled primitives (`components.rs`), `home.rs`, `direct_messages.rs`, `channels/{mod.rs, call_stage.rs}`, `settings/{mod.rs, appearance.rs, identity.rs, media.rs}`, `modals.rs`, and `help.rs`.
+- **`src/theme.rs`** — Light/Dark mode, 6 accent presets, 4 surface palettes, persisted to `gui_theme.json` (native) or `localStorage` (`wasm32`).
+- **`src/text_input.rs`** — Custom GPUI text input with clipboard, selection, and IME support.
+- **`src/config.rs` (native)** — Thin wrapper over `streuen_chat::runtime::{ProjectConfig, initialize_file_logging}` (`streuen_chat_gui.log`).
+- **`src/web.rs` (`wasm32`)** — Browser entry point bundling SIL-OFL Inter font and using `streuen_chat::media::web`.
 
-## Shared Data Directory & Configuration
+## Key Features & Configuration
 
-`streuen-chat-gui` uses the same data directory and `FileStorage` state (`streuen_state.json`) as `streuen-chat-cli`:
+- Full parity with `streuen-chat-cli`: PQ E2EE DMs, Text/Voice/Video channels, multi-device pairing, inline & popped-out call windows (`streuen-call-ui`), and live mic/speaker/camera tests.
+- Shares `STREUEN_CHAT_DATA`, `STREUEN_PASSPHRASE`, `RUST_LOG`, and log-rotation env vars with `chat-cli`.
 
-- **Override Data Directory (run multiple local nodes side-by-side):**
-  ```sh
-  STREUEN_CHAT_DATA=/tmp/streuen-node-1 cargo run --bin streuen-chat-gui
-  ```
-- **Encrypt Local State at Rest (Argon2id + AES-256-GCM):**
-  ```sh
-  STREUEN_PASSPHRASE="your-strong-passphrase" cargo run --bin streuen-chat-gui
-  ```
-- **Logs:** Written with automatic size-based rotation to `streuen_chat_gui.log` inside the data directory (controlled via `RUST_LOG`, `STREUEN_LOG_MAX_BYTES`, and `STREUEN_LOG_MAX_FILES`).
+See [`docs/clients.md`](../../docs/clients.md) for shortcuts and configuration.

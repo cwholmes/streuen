@@ -2,7 +2,6 @@ mod messages;
 mod navigation;
 mod settings_menu;
 mod users_panel;
-pub mod web_media;
 mod window;
 
 use std::collections::BTreeMap;
@@ -28,12 +27,22 @@ pub enum SelectedTarget {
     DirectMessage(UserId),
 }
 
+#[derive(Clone, PartialEq)]
+pub struct CallCallbacks {
+    pub join: Callback<ConversationId>,
+    pub drop: Callback<()>,
+    pub toggle_mute: Callback<()>,
+    pub toggle_deafen: Callback<()>,
+    pub toggle_video: Callback<()>,
+    pub pop_out: Callback<()>,
+    pub dock: Callback<()>,
+}
+
 pub enum ChatMsg {
     SelectTarget(SelectedTarget),
     Bootstrap(NetworkAddr),
     Connect(PeerId),
     ToggleSettings,
-    Receive(app::ToApp),
 }
 
 #[derive(Properties, PartialEq)]
@@ -52,20 +61,13 @@ pub struct ChatProps {
     pub device_inventory: DeviceInventory,
     pub messages_by_conv: Vec<(ConversationId, Vec<MessageBlock>)>,
     pub swarm_dispatch_cb: Callback<app::ToChat>,
-    pub register_app_cb: Callback<app::AppCallback>,
     pub add_contact_cb: Callback<ContactTicket>,
     pub redeem_pairing_cb: Callback<PairingTicket>,
     pub create_pairing_cb: Callback<()>,
     pub create_channel_cb: Callback<(String, ChannelKind)>,
     pub leave_channel_cb: Callback<ConversationId>,
     pub invite_to_channel_cb: Callback<(ConversationId, String, UserId)>,
-    pub join_call_cb: Callback<ConversationId>,
-    pub drop_call_cb: Callback<()>,
-    pub toggle_mute_cb: Callback<()>,
-    pub toggle_deafen_cb: Callback<()>,
-    pub toggle_video_cb: Callback<()>,
-    pub pop_out_call_cb: Callback<()>,
-    pub dock_call_cb: Callback<()>,
+    pub call_callbacks: CallCallbacks,
     pub call_popped_out: bool,
     pub update_media_settings_cb: Callback<MediaSettings>,
     pub refresh_devices_cb: Callback<()>,
@@ -82,12 +84,6 @@ impl Component for Chat {
     type Properties = ChatProps;
 
     fn create(ctx: &Context<Self>) -> Self {
-        let receive_app_event_cb = ctx.link().callback(ChatMsg::Receive);
-        ctx.props()
-            .register_app_cb
-            .emit(app::AppCallback::from(move |event| {
-                receive_app_event_cb.emit(event)
-            }));
         let initial = ctx
             .props()
             .channels
@@ -121,10 +117,6 @@ impl Component for Chat {
                 ctx.props()
                     .swarm_dispatch_cb
                     .emit(app::ToChat::Connect(peer_id));
-                false
-            }
-            ChatMsg::Receive(msg) => {
-                tracing::debug!("Received event in chat UI: {msg:?}");
                 false
             }
         }
@@ -184,8 +176,8 @@ impl Component for Chat {
             .messages_by_conv
             .iter()
             .find(|(id, _)| id == &conv_id)
-            .map(|(_, b)| b.clone())
-            .unwrap_or_default();
+            .map(|(_, b)| b.as_slice())
+            .unwrap_or(&[]);
 
         let rendered_messages: Vec<Message> = blocks
             .iter()
@@ -201,11 +193,7 @@ impl Component for Chat {
                         .map(|c| c.nickname.clone())
                         .unwrap_or_else(|| b.author_user_id.short())
                 };
-                Some(Message {
-                    text,
-                    sender,
-                    recipient: selected_label.clone(),
-                })
+                Some(Message { text, sender })
             })
             .collect();
 
@@ -218,148 +206,123 @@ impl Component for Chat {
             })
         };
 
-        let global_mute = {
-            let cb = ctx.props().toggle_mute_cb.clone();
-            Callback::from(move |_| cb.emit(()))
-        };
-        let global_deafen = {
-            let cb = ctx.props().toggle_deafen_cb.clone();
-            Callback::from(move |_| cb.emit(()))
-        };
-        let global_video = {
-            let cb = ctx.props().toggle_video_cb.clone();
-            Callback::from(move |_| cb.emit(()))
-        };
-        let global_popout = {
-            let cb = ctx.props().pop_out_call_cb.clone();
-            Callback::from(move |_| cb.emit(()))
-        };
-        let global_dock = {
-            let cb = ctx.props().dock_call_cb.clone();
-            Callback::from(move |_| cb.emit(()))
-        };
-        let global_drop = {
-            let cb = ctx.props().drop_call_cb.clone();
-            Callback::from(move |_| cb.emit(()))
-        };
+        let calls = &ctx.props().call_callbacks;
+        let global_mute = calls.toggle_mute.reform(|_: MouseEvent| ());
+        let global_deafen = calls.toggle_deafen.reform(|_: MouseEvent| ());
+        let global_video = calls.toggle_video.reform(|_: MouseEvent| ());
+        let global_popout = calls.pop_out.reform(|_: MouseEvent| ());
+        let global_dock = calls.dock.reform(|_: MouseEvent| ());
+        let global_drop = calls.drop.reform(|_: MouseEvent| ());
 
         html! {
-            <>
-                <div style="display: flex; flex-direction: column; height: 100vh; min-height: 0;">
-                    <Navigation on_toggle_settings={on_toggle_settings.clone()} />
-                    {
-                        if let Some(call) = &ctx.props().active_call {
-                            html! {
-                                <div class="streuen-global-call-banner">
-                                    <div class="streuen-global-call-info">
-                                        <span class="streuen-live-pill">{ "● LIVE CALL" }</span>
-                                        <strong>{ format!("{}{} ({} in call) · 🔒 PQ-E2EE", call.channel_kind.icon(), call.channel_name, call.participants.len()) }</strong>
-                                    </div>
-                                    <div class="streuen-call-controls">
-                                        <button type="button" class={classes!("streuen-call-btn", if call.local_muted { Some("warn") } else { None })} onclick={global_mute}>
-                                            { if call.local_muted { "🔇 Unmute" } else { "🎙 Mute" } }
-                                        </button>
-                                        <button type="button" class={classes!("streuen-call-btn", if call.local_deafened { Some("warn") } else { None })} onclick={global_deafen}>
-                                            { if call.local_deafened { "🔕 Undeafen" } else { "🔊 Deafen" } }
-                                        </button>
-                                        {
-                                            if call.channel_kind.supports_video() {
-                                                html! {
-                                                    <button type="button" class={classes!("streuen-call-btn", if call.local_video_enabled { Some("primary") } else { Some("danger") })} onclick={global_video}>
-                                                        { if call.local_video_enabled { "📹 Cam On" } else { "📹 Cam Off" } }
-                                                    </button>
-                                                }
-                                            } else {
-                                                html! {}
-                                            }
-                                        }
-                                        {
-                                            if ctx.props().call_popped_out {
-                                                html! {
-                                                    <button type="button" class="streuen-call-btn" onclick={global_dock}>
-                                                        { "↙ Dock" }
-                                                    </button>
-                                                }
-                                            } else {
-                                                html! {
-                                                    <button type="button" class="streuen-call-btn primary" onclick={global_popout}>
-                                                        { "↗ Pop Out" }
-                                                    </button>
-                                                }
-                                            }
-                                        }
-                                        <button type="button" class="streuen-call-btn danger" onclick={global_drop}>
-                                            { "✕ Drop Call" }
-                                        </button>
-                                    </div>
+            <div style="display: flex; flex-direction: column; height: 100vh; min-height: 0;">
+                <Navigation on_toggle_settings={on_toggle_settings.clone()} />
+                {
+                    if let Some(call) = &ctx.props().active_call {
+                        html! {
+                            <div class="streuen-global-call-banner">
+                                <div class="streuen-global-call-info">
+                                    <span class="streuen-live-pill">{ "● LIVE CALL" }</span>
+                                    <strong>{ format!("{}{} ({} in call) · 🔒 PQ-E2EE", call.channel_kind.icon(), call.channel_name, call.participants.len()) }</strong>
                                 </div>
-                            }
-                        } else {
-                            html! {}
+                                <div class="streuen-call-controls">
+                                    <button type="button" class={classes!("streuen-call-btn", call.local_muted.then_some("warn"))} onclick={global_mute}>
+                                        { if call.local_muted { "🔇 Unmute" } else { "🎙 Mute" } }
+                                    </button>
+                                    <button type="button" class={classes!("streuen-call-btn", call.local_deafened.then_some("warn"))} onclick={global_deafen}>
+                                        { if call.local_deafened { "🔕 Undeafen" } else { "🔊 Deafen" } }
+                                    </button>
+                                    {
+                                        if call.channel_kind.supports_video() {
+                                            html! {
+                                                <button type="button" class={classes!("streuen-call-btn", if call.local_video_enabled { Some("primary") } else { Some("danger") })} onclick={global_video}>
+                                                    { if call.local_video_enabled { "📹 Cam On" } else { "📹 Cam Off" } }
+                                                </button>
+                                            }
+                                        } else {
+                                            html! {}
+                                        }
+                                    }
+                                    {
+                                        if ctx.props().call_popped_out {
+                                            html! {
+                                                <button type="button" class="streuen-call-btn" onclick={global_dock}>
+                                                    { "↙ Dock" }
+                                                </button>
+                                            }
+                                        } else {
+                                            html! {
+                                                <button type="button" class="streuen-call-btn primary" onclick={global_popout}>
+                                                    { "↗ Pop Out" }
+                                                </button>
+                                            }
+                                        }
+                                    }
+                                    <button type="button" class="streuen-call-btn danger" onclick={global_drop}>
+                                        { "✕ Drop Call" }
+                                    </button>
+                                </div>
+                            </div>
                         }
+                    } else {
+                        html! {}
                     }
-                    <div style="display: flex; flex: 1; min-height: 0;">
-                        <div style="width: 260px; min-width: 240px; border-right: 1px solid #23272a;">
-                            <UsersPanel
-                                channels={ctx.props().channels.clone()}
-                                contacts={ctx.props().contacts.clone()}
-                                call_counts={ctx.props().call_counts.clone()}
-                                active_call={ctx.props().active_call.clone()}
-                                selected={self.selected.clone()}
-                                on_select={on_select}
-                                on_create_channel={ctx.props().create_channel_cb.clone()}
-                                on_leave_channel={ctx.props().leave_channel_cb.clone()}
-                            />
-                        </div>
-                        <div style="flex: 1; display: flex; justify-content: center; align-items: stretch; min-width: 0;">
-                            {
-                                if self.settings_open {
-                                    html! {
-                                        <SettingsMenu
-                                            user_id={ctx.props().user_id.clone()}
-                                            peer_id={ctx.props().peer_id}
-                                            linked_device_count={ctx.props().linked_device_count}
-                                            contact_ticket={ctx.props().contact_ticket.clone()}
-                                            pairing_ticket={ctx.props().pairing_ticket.clone()}
-                                            status_message={ctx.props().status_message.clone()}
-                                            media_settings={ctx.props().media_settings.clone()}
-                                            device_inventory={ctx.props().device_inventory.clone()}
-                                            on_close={on_toggle_settings}
-                                            bootstrap={on_bootstrap}
-                                            connect={on_connect}
-                                            add_contact={ctx.props().add_contact_cb.clone()}
-                                            redeem_pairing={ctx.props().redeem_pairing_cb.clone()}
-                                            create_pairing={ctx.props().create_pairing_cb.clone()}
-                                            update_media_settings={ctx.props().update_media_settings_cb.clone()}
-                                            refresh_devices={ctx.props().refresh_devices_cb.clone()}
-                                        />
-                                    }
-                                } else {
-                                    html! {
-                                        <ChatWindow
-                                            selected_label={selected_label}
-                                            selected_channel={selected_channel}
-                                            contacts={ctx.props().contacts.clone()}
-                                            active_call={ctx.props().active_call.clone()}
-                                            messages={rendered_messages}
-                                            on_send={on_send}
-                                            on_invite_user={ctx.props().invite_to_channel_cb.clone()}
-                                            on_join_call={ctx.props().join_call_cb.clone()}
-                                            on_drop_call={ctx.props().drop_call_cb.clone()}
-                                            on_toggle_mute={ctx.props().toggle_mute_cb.clone()}
-                                            on_toggle_deafen={ctx.props().toggle_deafen_cb.clone()}
-                                            on_toggle_video={ctx.props().toggle_video_cb.clone()}
-                                            on_pop_out_call={ctx.props().pop_out_call_cb.clone()}
-                                            on_dock_call={ctx.props().dock_call_cb.clone()}
-                                            call_popped_out={ctx.props().call_popped_out}
-                                        />
-                                    }
+                }
+                <div style="display: flex; flex: 1; min-height: 0;">
+                    <div style="width: 260px; min-width: 240px; border-right: 1px solid #23272a;">
+                        <UsersPanel
+                            channels={ctx.props().channels.clone()}
+                            contacts={ctx.props().contacts.clone()}
+                            call_counts={ctx.props().call_counts.clone()}
+                            active_call={ctx.props().active_call.clone()}
+                            selected={self.selected.clone()}
+                            on_select={on_select}
+                            on_create_channel={ctx.props().create_channel_cb.clone()}
+                            on_leave_channel={ctx.props().leave_channel_cb.clone()}
+                        />
+                    </div>
+                    <div style="flex: 1; display: flex; justify-content: center; align-items: stretch; min-width: 0;">
+                        {
+                            if self.settings_open {
+                                html! {
+                                    <SettingsMenu
+                                        user_id={ctx.props().user_id.clone()}
+                                        peer_id={ctx.props().peer_id}
+                                        linked_device_count={ctx.props().linked_device_count}
+                                        contact_ticket={ctx.props().contact_ticket.clone()}
+                                        pairing_ticket={ctx.props().pairing_ticket.clone()}
+                                        status_message={ctx.props().status_message.clone()}
+                                        media_settings={ctx.props().media_settings.clone()}
+                                        device_inventory={ctx.props().device_inventory.clone()}
+                                        on_close={on_toggle_settings}
+                                        bootstrap={on_bootstrap}
+                                        connect={on_connect}
+                                        add_contact={ctx.props().add_contact_cb.clone()}
+                                        redeem_pairing={ctx.props().redeem_pairing_cb.clone()}
+                                        create_pairing={ctx.props().create_pairing_cb.clone()}
+                                        update_media_settings={ctx.props().update_media_settings_cb.clone()}
+                                        refresh_devices={ctx.props().refresh_devices_cb.clone()}
+                                    />
+                                }
+                            } else {
+                                html! {
+                                    <ChatWindow
+                                        selected_label={selected_label}
+                                        selected_channel={selected_channel}
+                                        contacts={ctx.props().contacts.clone()}
+                                        active_call={ctx.props().active_call.clone()}
+                                        messages={rendered_messages}
+                                        on_send={on_send}
+                                        on_invite_user={ctx.props().invite_to_channel_cb.clone()}
+                                        call_callbacks={calls.clone()}
+                                        call_popped_out={ctx.props().call_popped_out}
+                                    />
                                 }
                             }
-                        </div>
+                        }
                     </div>
                 </div>
-            </>
+            </div>
         }
     }
 }

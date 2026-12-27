@@ -1,9 +1,8 @@
 use std::collections::BTreeMap;
 
-use aes_gcm::aead::{Aead, KeyInit};
-use aes_gcm::{Aes256Gcm, Nonce};
 use serde::{Deserialize, Serialize};
 
+use crate::crypto::{aead_decrypt, aead_encrypt};
 use crate::error::StorageError;
 use crate::hash::ContentHash;
 use crate::identity::UserId;
@@ -20,23 +19,19 @@ pub struct MailboxEnvelope {
 }
 
 impl MailboxEnvelope {
+    /// Encrypt `plaintext` into a Blind Mailbox envelope addressed to `recipient_user_id`.
     pub fn encrypt(
         recipient_user_id: UserId,
         shared_key: &[u8; 32],
         plaintext: &[u8],
         created_at_ms: u64,
     ) -> Result<Self, StorageError> {
-        let mut nonce = [0u8; 12];
-        getrandom::fill(&mut nonce)
-            .map_err(|e| StorageError::Crypto(format!("rng failed: {e}")))?;
-        let cipher = Aes256Gcm::new_from_slice(shared_key)
-            .map_err(|e| StorageError::Crypto(e.to_string()))?;
-        let ciphertext = cipher
-            .encrypt(&Nonce::from(nonce), plaintext)
-            .map_err(|e| StorageError::Crypto(e.to_string()))?;
+        let (nonce, ciphertext) = aead_encrypt(shared_key, plaintext, &[])?;
 
-        let mut hash_input = Vec::with_capacity(nonce.len() + ciphertext.len() + 8);
-        hash_input.extend_from_slice(recipient_user_id.as_str().as_bytes());
+        let uid_bytes = recipient_user_id.as_str().as_bytes();
+        let mut hash_input =
+            Vec::with_capacity(uid_bytes.len() + nonce.len() + ciphertext.len());
+        hash_input.extend_from_slice(uid_bytes);
         hash_input.extend_from_slice(&nonce);
         hash_input.extend_from_slice(&ciphertext);
         let id = ContentHash::digest(&hash_input);
@@ -50,12 +45,9 @@ impl MailboxEnvelope {
         })
     }
 
+    /// Decrypt the envelope payload using `shared_key`.
     pub fn decrypt(&self, shared_key: &[u8; 32]) -> Result<Vec<u8>, StorageError> {
-        let cipher = Aes256Gcm::new_from_slice(shared_key)
-            .map_err(|e| StorageError::Crypto(e.to_string()))?;
-        cipher
-            .decrypt(&Nonce::from(self.nonce), self.ciphertext.as_ref())
-            .map_err(|e| StorageError::Crypto(e.to_string()))
+        aead_decrypt(shared_key, &self.nonce, &self.ciphertext, &[])
     }
 }
 
@@ -66,10 +58,12 @@ pub struct MailboxStore {
 }
 
 impl MailboxStore {
+    /// Create an empty mailbox store.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Store an envelope, deduplicating by content hash `id`.
     pub fn store(&mut self, envelope: MailboxEnvelope) {
         let queue = self
             .queues
@@ -80,11 +74,37 @@ impl MailboxStore {
         }
     }
 
+    /// Remove and return all queued envelopes for `recipient`.
     pub fn drain_for(&mut self, recipient: &UserId) -> Vec<MailboxEnvelope> {
         self.queues.remove(recipient).unwrap_or_default()
     }
 
+    /// Return the number of envelopes currently queued for `recipient`.
     pub fn count_for(&self, recipient: &UserId) -> usize {
-        self.queues.get(recipient).map(|q| q.len()).unwrap_or(0)
+        self.queues.get(recipient).map_or(0, Vec::len)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::SigningKeypair;
+
+    #[test]
+    fn blind_mailbox_encrypt_store_and_drain() {
+        let bob = UserId::from_root_keypair(&SigningKeypair::generate_ed25519());
+        let shared_key = [42u8; 32];
+        let env =
+            MailboxEnvelope::encrypt(bob.clone(), &shared_key, b"offline message", 5000).unwrap();
+        assert_ne!(env.ciphertext, b"offline message");
+
+        let mut store = MailboxStore::new();
+        store.store(env.clone());
+        store.store(env); // deduplicates
+        assert_eq!(store.count_for(&bob), 1);
+
+        let drained = store.drain_for(&bob);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].decrypt(&shared_key).unwrap(), b"offline message");
     }
 }

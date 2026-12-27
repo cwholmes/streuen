@@ -11,6 +11,7 @@ use crate::error::StorageError;
 pub struct ContentHash([u8; 32]);
 
 impl ContentHash {
+    /// Compute the SHA-256 digest of `bytes`.
     pub fn digest(bytes: &[u8]) -> Self {
         let mut hasher = Sha256::new();
         hasher.update(bytes);
@@ -20,19 +21,23 @@ impl ContentHash {
         Self(arr)
     }
 
+    /// Compute the SHA-256 digest of the canonical JSON encoding of `value`.
     pub fn of_serializable<T: Serialize>(value: &T) -> Result<Self, StorageError> {
         let bytes = serde_json::to_vec(value)?;
         Ok(Self::digest(&bytes))
     }
 
+    /// Wrap an existing 32-byte digest.
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
     }
 
+    /// Borrow the underlying 32-byte digest.
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
 
+    /// Return the first 6 bytes (12 hex characters) for concise display.
     pub fn short(&self) -> String {
         hex::encode(&self.0[..6])
     }
@@ -77,5 +82,20 @@ impl<'de> Deserialize<'de> for ContentHash {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let s = String::deserialize(deserializer)?;
         Self::from_str(&s).map_err(serde::de::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn digest_roundtrip_and_invalid_hex() {
+        let h = ContentHash::digest(b"streuen");
+        let parsed: ContentHash = h.to_string().parse().unwrap();
+        assert_eq!(parsed, h);
+        assert_eq!(h.short().len(), 12);
+        assert!("not-hex".parse::<ContentHash>().is_err());
+        assert!("abcd".parse::<ContentHash>().is_err());
     }
 }

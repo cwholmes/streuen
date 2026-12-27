@@ -6,6 +6,7 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, Tabs, Widget},
 };
 
+#[derive(Default)]
 pub struct NavBar {
     index: usize,
     dm_count: usize,
@@ -30,18 +31,6 @@ impl NavBar {
         self.channel_count = channel_count;
         self.connected_peers = connected_peers;
         self.active_call_banner = active_call_banner;
-    }
-}
-
-impl Default for NavBar {
-    fn default() -> Self {
-        Self {
-            index: 0,
-            dm_count: 0,
-            channel_count: 0,
-            connected_peers: 0,
-            active_call_banner: None,
-        }
     }
 }
 

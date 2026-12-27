@@ -6,10 +6,8 @@ edition.workspace = true
 
 [dependencies]
 gpui = { workspace = true, default-features = false }
-image = { version = "0.25", default-features = false }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-smallvec = "1"
 streuen-call-ui = { workspace = true, features = ["gpui"] }
 streuen-chat = { workspace = true }
 streuen-storage = { workspace = true }
@@ -17,35 +15,21 @@ tracing = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 color-eyre = { workspace = true }
-directories = { workspace = true }
 gpui_platform = { workspace = true, default-features = false, features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
+streuen-chat = { workspace = true, features = ["client-runtime"] }
 tokio = { workspace = true, features = ["full"] }
-tracing-error = { workspace = true }
-tracing-subscriber = { workspace = true, features = ["env-filter"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 futures-timer = { workspace = true }
 getrandom = { workspace = true, features = ["wasm_js"] }
 gpui_platform = { workspace = true, default-features = false }
-js-sys = { workspace = true }
+streuen-chat = { workspace = true, features = ["web-media"] }
 tracing-wasm = { workspace = true }
-wasm-bindgen = { workspace = true }
-wasm-bindgen-futures = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies.web-sys]
 workspace = true
 features = [
-    "AudioBuffer",
-    "AudioBufferSourceNode",
     "AudioContext",
-    "AudioDestinationNode",
-    "AudioNode",
-    "AudioParam",
-    "GainNode",
-    "MediaDeviceInfo",
-    "MediaDeviceKind",
-    "MediaDevices",
-    "Navigator",
     "Storage",
     "Window",
 ]
