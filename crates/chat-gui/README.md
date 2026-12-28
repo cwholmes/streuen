@@ -23,7 +23,7 @@ RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo check -p streuen-chat-gui --
 
 ## Key Features & Configuration
 
-- Full parity with `streuen-chat-cli`: PQ E2EE DMs, Text/Voice/Video channels, multi-device pairing, inline & popped-out call windows (`streuen-call-ui`), and live mic/speaker/camera tests.
+- Full parity with `streuen-chat-cli`: PQ E2EE DMs, Text/Voice/Video channels, multi-device pairing, inline & popped-out call windows (`streuen-call-ui`), screen sharing (whole monitor or single app + optional app audio) with inline tiles, dedicated pop-out screen-share windows, and fullscreen mode, plus live mic/speaker/camera tests.
 - Shares `STREUEN_CHAT_DATA`, `STREUEN_PASSPHRASE`, `RUST_LOG`, and log-rotation env vars with `chat-cli`.
 
 See [`docs/clients.md`](../../docs/clients.md) for shortcuts and configuration.

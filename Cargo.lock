@@ -335,6 +335,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.4",
  "serde",
+ "tokio",
  "zbus 6.9.0",
 ]
 
@@ -8038,6 +8039,7 @@ dependencies = [
 name = "streuen-chat"
 version = "0.1.0"
 dependencies = [
+ "ashpd 0.14.3",
  "base64 0.23.1",
  "cpal",
  "directories",
@@ -8047,6 +8049,7 @@ dependencies = [
  "hex",
  "image",
  "js-sys",
+ "libc",
  "libp2p",
  "serde",
  "serde_json",
@@ -8060,6 +8063,8 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+ "windows 0.61.3",
+ "x11rb 0.13.2",
 ]
 
 [[package]]

@@ -260,10 +260,18 @@ fn synthesize_plc_frame(prev: &[f32], loss_streak: u8) -> Vec<f32> {
         .collect()
 }
 
-/// Multi-peer audio mixer backed by per-peer sequence-ordered adaptive jitter buffers.
+/// Logical audio stream track per remote peer so microphone voice and shared application audio
+/// maintain independent adaptive jitter buffers and never collide on sequence numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AudioTrack {
+    Voice,
+    ScreenAudio,
+}
+
+/// Multi-peer audio mixer backed by per-peer, per-track sequence-ordered adaptive jitter buffers.
 pub struct AudioMixer {
     output_sample_rate: u32,
-    peers: HashMap<PeerId, PeerJitterBuffer>,
+    peers: HashMap<(PeerId, AudioTrack), PeerJitterBuffer>,
     last_playback_rms: f32,
 }
 
@@ -289,7 +297,7 @@ impl AudioMixer {
         let resampled = resample_mono(samples, src_rate, self.output_sample_rate);
         let buf = self
             .peers
-            .entry(peer)
+            .entry((peer, AudioTrack::Voice))
             .or_insert_with(|| PeerJitterBuffer::new(false));
         buf.synthetic_seq = buf.synthetic_seq.wrapping_add(1);
         let seq = buf.synthetic_seq;
@@ -304,23 +312,51 @@ impl AudioMixer {
         samples: &[f32],
         src_rate: u32,
     ) {
+        self.push_peer_track_sequenced(peer, AudioTrack::Voice, sequence, samples, src_rate);
+    }
+
+    /// Push a sequenced remote screen-share application audio frame into its own jitter buffer.
+    pub fn push_peer_screen_audio_sequenced(
+        &mut self,
+        peer: PeerId,
+        sequence: u64,
+        samples: &[f32],
+        src_rate: u32,
+    ) {
+        self.push_peer_track_sequenced(peer, AudioTrack::ScreenAudio, sequence, samples, src_rate);
+    }
+
+    fn push_peer_track_sequenced(
+        &mut self,
+        peer: PeerId,
+        track: AudioTrack,
+        sequence: u64,
+        samples: &[f32],
+        src_rate: u32,
+    ) {
         if samples.is_empty() {
             return;
         }
         let resampled = resample_mono(samples, src_rate, self.output_sample_rate);
         let buf = self
             .peers
-            .entry(peer)
+            .entry((peer, track))
             .or_insert_with(|| PeerJitterBuffer::new(true));
         buf.push_sequenced(sequence, resampled, self.output_sample_rate, now_ms());
     }
 
     pub fn jitter_stats_for(&self, peer: &PeerId) -> Option<JitterBufferStats> {
-        self.peers.get(peer).map(PeerJitterBuffer::stats)
+        self.peers
+            .get(&(*peer, AudioTrack::Voice))
+            .map(PeerJitterBuffer::stats)
+    }
+
+    pub fn remove_peer_track(&mut self, peer: &PeerId, track: AudioTrack) {
+        self.peers.remove(&(*peer, track));
     }
 
     pub fn remove_peer(&mut self, peer: &PeerId) {
-        self.peers.remove(peer);
+        self.peers.retain(|(p, _), _| p != peer);
     }
 
     pub fn clear(&mut self) {
@@ -486,5 +522,24 @@ mod tests {
         mixer.push_peer_audio_sequenced(peer, 2, &f2, 16_000);
         let stats_after = mixer.jitter_stats_for(&peer).unwrap();
         assert_eq!(stats_after.dropped_late, 1);
+
+        // Concurrent ScreenAudio track for the same peer mixes cleanly without colliding on seq.
+        // Drain one frame first so the voice track's fade-out tail completes cleanly.
+        let mut fade_out = vec![0.0f32; frame_len];
+        mixer.mix_into_interleaved(&mut fade_out, 1, 100, false);
+
+        let sa1 = vec![0.15f32; frame_len];
+        let sa2 = vec![0.15f32; frame_len];
+        let sa3 = vec![0.15f32; frame_len];
+        mixer.push_peer_screen_audio_sequenced(peer, 1, &sa1, 16_000);
+        mixer.push_peer_screen_audio_sequenced(peer, 2, &sa2, 16_000);
+        mixer.push_peer_screen_audio_sequenced(peer, 3, &sa3, 16_000);
+        let mut mixed_out = vec![0.0f32; frame_len];
+        mixer.mix_into_interleaved(&mut mixed_out, 1, 100, false);
+        assert!((mixed_out[10] - 0.15f32.tanh()).abs() < 0.02);
+
+        // Removing only ScreenAudio leaves Voice track intact.
+        mixer.remove_peer_track(&peer, AudioTrack::ScreenAudio);
+        assert!(mixer.jitter_stats_for(&peer).is_some());
     }
 }

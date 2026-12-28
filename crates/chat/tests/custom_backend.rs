@@ -115,6 +115,7 @@ async fn custom_non_libp2p_network_backend_runs_full_e2ee_chat_and_media_call() 
         event_tx: UnboundedSender<TransportEvent>,
         audio_tx: UnboundedSender<MediaStreamLifecycle>,
         video_tx: UnboundedSender<MediaStreamLifecycle>,
+        screen_tx: UnboundedSender<MediaStreamLifecycle>,
     }
     #[derive(Default)]
     struct InMemoryHub {
@@ -193,6 +194,7 @@ async fn custom_non_libp2p_network_backend_runs_full_e2ee_chat_and_media_call() 
                         let tx = match lane {
                             MediaLane::Audio => &remote.audio_tx,
                             MediaLane::Video => &remote.video_tx,
+                            MediaLane::Screen => &remote.screen_tx,
                         };
                         let _ = tx.unbounded_send(MediaStreamLifecycle::InboundOpened {
                             peer_id: self.local_peer,
@@ -203,6 +205,7 @@ async fn custom_non_libp2p_network_backend_runs_full_e2ee_chat_and_media_call() 
                         let tx = match lane {
                             MediaLane::Audio => &local.audio_tx,
                             MediaLane::Video => &local.video_tx,
+                            MediaLane::Screen => &local.screen_tx,
                         };
                         let _ = tx.unbounded_send(MediaStreamLifecycle::OutboundOpened {
                             peer_id,
@@ -236,6 +239,7 @@ async fn custom_non_libp2p_network_backend_runs_full_e2ee_chat_and_media_call() 
                     event_tx,
                     audio_tx: media_sinks.audio_tx,
                     video_tx: media_sinks.video_tx,
+                    screen_tx: media_sinks.screen_tx,
                 },
             );
             Ok(StartedNetwork {
@@ -323,7 +327,7 @@ async fn custom_non_libp2p_network_backend_runs_full_e2ee_chat_and_media_call() 
         .create_channel_with_kind("custom-call".into(), ChannelKind::Video)
         .unwrap();
     alice
-        .invite_user_to_channel(video_id.clone(), "custom-call".into(), bob_uid)
+        .invite_user_to_channel(video_id.clone(), "custom-call".into(), bob_uid.clone())
         .unwrap();
     let mut bob_invited = false;
     for _ in 0..80 {
@@ -392,6 +396,207 @@ async fn custom_non_libp2p_network_backend_runs_full_e2ee_chat_and_media_call() 
     }
     assert!(got_audio);
     assert!(got_video);
+
+    // Turning camera OFF must remove Alice's cached video frame on Bob (no frozen last frame).
+    assert!(!alice.toggle_video().unwrap());
+    let mut bob_cleared_camera = false;
+    for _ in 0..80 {
+        let _ = alice.drain_events();
+        let _ = bob.drain_events();
+        let light = bob.active_call_light().unwrap();
+        if !light.remote_video_gens.contains_key(&alice_uid)
+            && !bob
+                .active_call()
+                .unwrap()
+                .remote_video_frames
+                .contains_key(&alice_uid)
+        {
+            bob_cleared_camera = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        bob_cleared_camera,
+        "Bob must remove Alice's camera tile when Alice turns her camera off"
+    );
+
+    // Turning camera back ON restores Alice's video stream on Bob.
+    assert!(alice.toggle_video().unwrap());
+    let mut alice_cam_on_seen = false;
+    for _ in 0..80 {
+        let _ = alice.drain_events();
+        let _ = bob.drain_events();
+        if bob
+            .call_participants_for(&video_id)
+            .iter()
+            .any(|p| p.user_id == alice_uid && p.video_enabled)
+        {
+            alice_cam_on_seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(alice_cam_on_seen);
+    alice.push_external_video_frame(generate_test_pattern_frame(16, 12, 3, 60, false));
+    let mut bob_restored_camera = false;
+    for _ in 0..80 {
+        let _ = alice.drain_events();
+        let _ = bob.drain_events();
+        if bob
+            .active_call()
+            .unwrap()
+            .remote_video_frames
+            .contains_key(&alice_uid)
+        {
+            bob_restored_camera = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        bob_restored_camera,
+        "Bob must see Alice's camera again when Alice re-enables it"
+    );
+
+    // -----------------------------------------------------------------------
+    // Opt-in E2EE Screen Sharing (Video + Per-App Audio) alongside active Camera
+    // -----------------------------------------------------------------------
+    alice
+        .start_external_screen_share("Firefox".into(), true)
+        .unwrap();
+
+    // Wait for Bob's roster to reflect Alice's screen share advertisement.
+    let mut bob_saw_share = false;
+    for _ in 0..80 {
+        let _ = alice.drain_events();
+        let _ = bob.drain_events();
+        if bob.call_participants_for(&video_id).iter().any(|p| {
+            p.user_id == alice_uid
+                && p.screen_sharing
+                && p.screen_share_audio
+                && p.screen_share_label.as_deref() == Some("Firefox")
+        }) {
+            bob_saw_share = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(bob_saw_share, "Bob must see Alice's screen share in roster");
+
+    // Before Bob clicks Watch, Alice sends zero screen packets over the wire.
+    let screen_frame_1 = generate_test_pattern_frame(32, 18, 2, 40, false);
+    let screen_audio_1 = encode_mulaw_f32(&vec![0.30f32; 160]);
+    alice.push_external_screen_frame(screen_frame_1);
+    alice.push_external_screen_audio_frame(screen_audio_1, 16_000);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let _ = alice.drain_events();
+    let _ = bob.drain_events();
+    assert_eq!(alice.active_call().unwrap().tx_screen_frames, 0);
+    assert!(
+        !bob.active_call()
+            .unwrap()
+            .remote_screen_frames
+            .contains_key(&alice_uid)
+    );
+
+    // Bob opts in to watch Alice's screen share.
+    bob.watch_screen_share(alice_uid.clone()).unwrap();
+    let mut alice_saw_watcher = false;
+    let alice_peer = alice.device_peer_id();
+    for _ in 0..80 {
+        let _ = alice.drain_events();
+        let _ = bob.drain_events();
+        if alice
+            .call_participants_for(&video_id)
+            .iter()
+            .any(|p| p.user_id == bob_uid && p.watching_screen_shares.contains(&alice_peer))
+        {
+            alice_saw_watcher = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        alice_saw_watcher,
+        "Alice must see Bob watching her screen share"
+    );
+
+    // Now Alice transmits screen video + app audio; Bob receives BOTH while camera stays intact!
+    let screen_frame_2 = generate_test_pattern_frame(64, 36, 7, 65, false);
+    let screen_audio_2 = encode_mulaw_f32(&vec![0.42f32; 160]);
+    alice.push_external_screen_frame(screen_frame_2);
+    alice.push_external_screen_audio_frame(screen_audio_2.clone(), 16_000);
+
+    let mut bob_got_screen_video = false;
+    let mut bob_got_screen_audio = false;
+    for _ in 0..80 {
+        let _ = alice.drain_events();
+        for ev in bob.drain_events() {
+            if let ToApp::AudioFrameReceived {
+                conversation_id,
+                sender_user_id,
+                mulaw_bytes,
+                ..
+            } = ev
+                && conversation_id == video_id
+                && sender_user_id == alice_uid
+                && mulaw_bytes == screen_audio_2
+            {
+                bob_got_screen_audio = true;
+            }
+        }
+        if let Some(snap) = bob.active_call()
+            && let Some(sf) = snap.remote_screen_frames.get(&alice_uid)
+            && (sf.width, sf.height) == (64, 36)
+        {
+            assert!(snap.remote_video_frames.contains_key(&alice_uid));
+            bob_got_screen_video = true;
+        }
+        if bob_got_screen_video && bob_got_screen_audio {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(bob_got_screen_video, "Bob must receive E2EE screen video");
+    assert!(
+        bob_got_screen_audio,
+        "Bob must receive E2EE shared app audio"
+    );
+
+    // Bob mutes stream audio independently -> subsequent screen audio is dropped locally.
+    assert!(bob.toggle_screen_share_audio_mute(&alice_uid).unwrap());
+    let muted_screen_audio = encode_mulaw_f32(&vec![0.55f32; 160]);
+    alice.push_external_screen_audio_frame(muted_screen_audio.clone(), 16_000);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    for ev in bob.drain_events() {
+        if let ToApp::AudioFrameReceived { mulaw_bytes, .. } = ev {
+            assert_ne!(
+                mulaw_bytes, muted_screen_audio,
+                "muted stream audio must not play"
+            );
+        }
+    }
+
+    // Alice stops sharing -> Bob's watched/remote screen state prunes automatically.
+    alice.stop_screen_share().unwrap();
+    let mut bob_pruned = false;
+    for _ in 0..80 {
+        let _ = alice.drain_events();
+        let _ = bob.drain_events();
+        let snap = bob.active_call().unwrap();
+        if !snap.watched_screen_shares.contains(&alice_uid)
+            && !snap.remote_screen_frames.contains_key(&alice_uid)
+        {
+            bob_pruned = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        bob_pruned,
+        "Bob's watched screen share should prune when sharer stops"
+    );
 
     alice.drop_call().unwrap();
     bob.drop_call().unwrap();

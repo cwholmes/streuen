@@ -26,14 +26,16 @@ use streuen_storage::{
 use streuen_storage::MemoryStorage;
 
 #[cfg(not(target_arch = "wasm32"))]
-use calls::OutboundVideoEncoder;
+use calls::{OutboundScreenEncoder, OutboundVideoEncoder};
 use crate::call::CallRegistry;
 use crate::discovery::{ContactTicket, PairingTicket};
 pub use crate::engine::ToChat;
 use crate::engine::{ActivePairing, EngineCommandSender, SharedNodeState, start_node_engine};
 use crate::media::AudioMixer;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::media::{NativeCallMediaHandle, NativeCameraTestHandle, NativeMicTestHandle};
+use crate::media::{
+    NativeCallMediaHandle, NativeCameraTestHandle, NativeMicTestHandle, NativeScreenShareHandle,
+};
 use crate::media_plane::{MediaKeyCache, MediaPlaneHandle};
 use crate::network::{NetworkAddr, NetworkBackend};
 
@@ -61,10 +63,15 @@ pub struct ChatApp {
     pub(super) engine_sender: EngineCommandSender,
     pub(super) media_plane: MediaPlaneHandle,
     pub(super) video_bitrate_kbps: Arc<AtomicU32>,
+    pub(super) screen_bitrate_kbps: Arc<AtomicU32>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) media_handle: Option<NativeCallMediaHandle>,
     #[cfg(not(target_arch = "wasm32"))]
     video_encoder: Option<OutboundVideoEncoder>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) screen_share_handle: Option<NativeScreenShareHandle>,
+    #[cfg(not(target_arch = "wasm32"))]
+    screen_encoder: Option<OutboundScreenEncoder>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) mic_test: Option<NativeMicTestHandle>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -121,10 +128,14 @@ impl ChatApp {
         let active_pairing = Arc::new(Mutex::new(None));
         let mailbox = Arc::new(Mutex::new(MailboxStore::new()));
         let calls = Arc::new(Mutex::new(CallRegistry::new()));
-        let (sample_rate, initial_bitrate) = {
+        let (sample_rate, initial_bitrate, initial_screen_bitrate) = {
             let guard = store.lock().unwrap();
             let ms = guard.media_settings();
-            (ms.sample_rate_hz, ms.video_bitrate_kbps)
+            (
+                ms.sample_rate_hz,
+                ms.video_bitrate_kbps,
+                ms.screen_share_bitrate_kbps,
+            )
         };
         let audio_mixer = Arc::new(Mutex::new(AudioMixer::new(sample_rate)));
         let (app_tx, app_rx) = mpsc::unbounded();
@@ -162,10 +173,15 @@ impl ChatApp {
             engine_sender,
             media_plane,
             video_bitrate_kbps: Arc::new(AtomicU32::new(initial_bitrate)),
+            screen_bitrate_kbps: Arc::new(AtomicU32::new(initial_screen_bitrate)),
             #[cfg(not(target_arch = "wasm32"))]
             media_handle: None,
             #[cfg(not(target_arch = "wasm32"))]
             video_encoder: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            screen_share_handle: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            screen_encoder: None,
             #[cfg(not(target_arch = "wasm32"))]
             mic_test: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -585,6 +601,10 @@ pub enum ToApp {
     },
     CallMediaUpdated {
         conversation_id: ConversationId,
+    },
+    ScreenShareEnded {
+        conversation_id: ConversationId,
+        reason: String,
     },
     AudioFrameReceived {
         conversation_id: ConversationId,

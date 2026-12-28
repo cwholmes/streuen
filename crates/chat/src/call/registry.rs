@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use streuen_storage::{ChannelKind, ConversationId, LocalStore, PeerId, UserId};
@@ -17,6 +17,10 @@ pub struct CallParticipant {
     pub joined_at_ms: u64,
     pub last_seen_ms: u64,
     pub direct_peers: Vec<PeerId>,
+    pub screen_sharing: bool,
+    pub screen_share_audio: bool,
+    pub screen_share_label: Option<String>,
+    pub watching_screen_shares: Vec<PeerId>,
 }
 
 /// Decoded RGB24 video frame ready for terminal half-block, GPUI `RenderImage`, or browser `<canvas>` rendering.
@@ -63,19 +67,39 @@ pub struct ActiveCallSnapshot {
     pub local_video_enabled: bool,
     pub local_speaking: bool,
     pub local_audio_level: u8,
+    pub local_screen_sharing: bool,
+    pub local_screen_share_audio: bool,
+    pub local_screen_share_label: Option<String>,
+    pub screen_share_status: String,
+    pub watched_screen_shares: BTreeSet<UserId>,
+    pub muted_screen_audio: BTreeSet<UserId>,
     pub participants: Vec<CallParticipant>,
     pub local_video_frame: Option<VideoFrame>,
     pub remote_video_frames: BTreeMap<UserId, VideoFrame>,
+    pub local_screen_frame: Option<VideoFrame>,
+    pub remote_screen_frames: BTreeMap<UserId, VideoFrame>,
     pub audio_engine_status: String,
     pub video_engine_status: String,
     pub tx_audio_packets: u64,
     pub rx_audio_packets: u64,
     pub tx_video_frames: u64,
     pub rx_video_frames: u64,
+    pub tx_screen_frames: u64,
+    pub rx_screen_frames: u64,
     /// Encrypted packets forwarded by this node on behalf of other call members.
     pub relayed_tx_packets: u64,
     /// Encrypted packets received via an intermediate call-member relay (`hop_count > 0`).
     pub relayed_rx_packets: u64,
+}
+
+/// Lightweight active call metadata paired with monotonic video & screen frame generation counters.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveCallLight {
+    pub snapshot: ActiveCallSnapshot,
+    pub local_video_gen: u64,
+    pub remote_video_gens: BTreeMap<UserId, u64>,
+    pub local_screen_gen: u64,
+    pub remote_screen_gens: BTreeMap<UserId, u64>,
 }
 
 /// Local active call session metadata stored inside [`CallRegistry`].
@@ -89,22 +113,38 @@ pub struct LocalCallSession {
     pub video_enabled: bool,
     pub speaking: bool,
     pub audio_level: u8,
+    pub screen_sharing: bool,
+    pub screen_share_audio: bool,
+    pub screen_share_label: Option<String>,
+    pub screen_share_status: String,
+    pub watched_screen_shares: BTreeSet<UserId>,
+    pub muted_screen_audio: BTreeSet<UserId>,
     pub audio_engine_status: String,
     pub video_engine_status: String,
     pub local_video_frame: Option<VideoFrame>,
     pub remote_video_frames: BTreeMap<UserId, VideoFrame>,
+    pub local_screen_frame: Option<VideoFrame>,
+    pub remote_screen_frames: BTreeMap<UserId, VideoFrame>,
     pub tx_audio_packets: u64,
     pub rx_audio_packets: u64,
     pub tx_video_frames: u64,
     pub rx_video_frames: u64,
+    pub tx_screen_frames: u64,
+    pub rx_screen_frames: u64,
     pub relayed_tx_packets: u64,
     pub relayed_rx_packets: u64,
     pub audio_seq: u64,
+    pub screen_audio_seq: u64,
     pub video_seq: u64,
+    pub screen_video_seq: u64,
     /// Monotonic generation counter incremented whenever `local_video_frame` changes.
     pub local_video_gen: u64,
     /// Per-user monotonic generation counters incremented whenever `remote_video_frames[uid]` changes.
     pub remote_video_gens: BTreeMap<UserId, u64>,
+    /// Monotonic generation counter incremented whenever `local_screen_frame` changes.
+    pub local_screen_gen: u64,
+    /// Per-user monotonic generation counters incremented whenever `remote_screen_frames[uid]` changes.
+    pub remote_screen_gens: BTreeMap<UserId, u64>,
 }
 
 /// Thread-safe call roster and active call session state shared between `ChatApp`,
@@ -126,10 +166,43 @@ impl CallRegistry {
         conversation_id: &ConversationId,
         participant: CallParticipant,
     ) {
-        self.rosters
-            .entry(conversation_id.clone())
-            .or_default()
-            .insert(participant.device_peer_id, participant);
+        let uid = participant.user_id.clone();
+        let video_enabled = participant.video_enabled;
+        let screen_sharing = participant.screen_sharing;
+        let map = self.rosters.entry(conversation_id.clone()).or_default();
+        map.insert(participant.device_peer_id, participant);
+
+        // If a remote user disabled their camera across all their devices in this call,
+        // prune their cached camera frame & generation entry so their last frame never freezes on screen.
+        if !video_enabled
+            && let Some(session) = &mut self.active_session
+            && &session.conversation_id == conversation_id
+        {
+            let still_has_video = map
+                .values()
+                .any(|p| p.user_id == uid && p.video_enabled);
+            if !still_has_video {
+                session.remote_video_frames.remove(&uid);
+                session.remote_video_gens.remove(&uid);
+            }
+        }
+
+        // If a remote user stopped screen sharing across all their devices in this call,
+        // prune stale cached screen frames & watch/mute entries cleanly.
+        if !screen_sharing
+            && let Some(session) = &mut self.active_session
+            && &session.conversation_id == conversation_id
+        {
+            let still_sharing = map
+                .values()
+                .any(|p| p.user_id == uid && p.screen_sharing);
+            if !still_sharing {
+                session.remote_screen_frames.remove(&uid);
+                session.remote_screen_gens.remove(&uid);
+                session.watched_screen_shares.remove(&uid);
+                session.muted_screen_audio.remove(&uid);
+            }
+        }
     }
 
     pub fn remove_participant(
@@ -149,6 +222,27 @@ impl CallRegistry {
                     if !still_present {
                         session.remote_video_frames.remove(&prev.user_id);
                         session.remote_video_gens.remove(&prev.user_id);
+                        session.remote_screen_frames.remove(&prev.user_id);
+                        session.remote_screen_gens.remove(&prev.user_id);
+                        session.watched_screen_shares.remove(&prev.user_id);
+                        session.muted_screen_audio.remove(&prev.user_id);
+                    } else {
+                        if !map
+                            .values()
+                            .any(|p| p.user_id == prev.user_id && p.video_enabled)
+                        {
+                            session.remote_video_frames.remove(&prev.user_id);
+                            session.remote_video_gens.remove(&prev.user_id);
+                        }
+                        if !map
+                            .values()
+                            .any(|p| p.user_id == prev.user_id && p.screen_sharing)
+                        {
+                            session.remote_screen_frames.remove(&prev.user_id);
+                            session.remote_screen_gens.remove(&prev.user_id);
+                            session.watched_screen_shares.remove(&prev.user_id);
+                            session.muted_screen_audio.remove(&prev.user_id);
+                        }
                     }
                 }
             }
@@ -207,6 +301,27 @@ impl CallRegistry {
             .collect()
     }
 
+    /// Resolve all device PeerIds for `watched_screen_shares` in the active call roster.
+    pub fn watched_screen_peer_ids(&self, conversation_id: &ConversationId) -> Vec<PeerId> {
+        let Some(session) = self.active_session.as_ref() else {
+            return Vec::new();
+        };
+        if &session.conversation_id != conversation_id || session.watched_screen_shares.is_empty() {
+            return Vec::new();
+        }
+        let Some(roster) = self.rosters.get(conversation_id) else {
+            return Vec::new();
+        };
+        let mut peers: Vec<PeerId> = roster
+            .values()
+            .filter(|p| p.screen_sharing && session.watched_screen_shares.contains(&p.user_id))
+            .map(|p| p.device_peer_id)
+            .collect();
+        peers.sort();
+        peers.dedup();
+        peers
+    }
+
     fn build_snapshot(&self, session: &LocalCallSession, include_frames: bool) -> ActiveCallSnapshot {
         ActiveCallSnapshot {
             conversation_id: session.conversation_id.clone(),
@@ -217,6 +332,12 @@ impl CallRegistry {
             local_video_enabled: session.video_enabled,
             local_speaking: session.speaking,
             local_audio_level: session.audio_level,
+            local_screen_sharing: session.screen_sharing,
+            local_screen_share_audio: session.screen_share_audio,
+            local_screen_share_label: session.screen_share_label.clone(),
+            screen_share_status: session.screen_share_status.clone(),
+            watched_screen_shares: session.watched_screen_shares.clone(),
+            muted_screen_audio: session.muted_screen_audio.clone(),
             participants: self.participants_for(&session.conversation_id),
             local_video_frame: include_frames
                 .then(|| session.local_video_frame.clone())
@@ -226,12 +347,22 @@ impl CallRegistry {
             } else {
                 BTreeMap::new()
             },
+            local_screen_frame: include_frames
+                .then(|| session.local_screen_frame.clone())
+                .flatten(),
+            remote_screen_frames: if include_frames {
+                session.remote_screen_frames.clone()
+            } else {
+                BTreeMap::new()
+            },
             audio_engine_status: session.audio_engine_status.clone(),
             video_engine_status: session.video_engine_status.clone(),
             tx_audio_packets: session.tx_audio_packets,
             rx_audio_packets: session.rx_audio_packets,
             tx_video_frames: session.tx_video_frames,
             rx_video_frames: session.rx_video_frames,
+            tx_screen_frames: session.tx_screen_frames,
+            rx_screen_frames: session.rx_screen_frames,
             relayed_tx_packets: session.relayed_tx_packets,
             relayed_rx_packets: session.relayed_rx_packets,
         }
@@ -242,17 +373,17 @@ impl CallRegistry {
         Some(self.build_snapshot(session, true))
     }
 
-    /// Lightweight snapshot of the active call WITHOUT cloning large RGB video frame buffers,
-    /// paired with `(local_video_gen, remote_video_gens)` so UIs only fetch changed frames.
-    pub fn snapshot_without_frames(
-        &self,
-    ) -> Option<(ActiveCallSnapshot, u64, BTreeMap<UserId, u64>)> {
+    /// Lightweight snapshot of the active call WITHOUT cloning large RGB video/screen buffers,
+    /// paired with monotonic frame generation counters so UIs only fetch changed frames.
+    pub fn snapshot_without_frames(&self) -> Option<ActiveCallLight> {
         let session = self.active_session.as_ref()?;
-        Some((
-            self.build_snapshot(session, false),
-            session.local_video_gen,
-            session.remote_video_gens.clone(),
-        ))
+        Some(ActiveCallLight {
+            snapshot: self.build_snapshot(session, false),
+            local_video_gen: session.local_video_gen,
+            remote_video_gens: session.remote_video_gens.clone(),
+            local_screen_gen: session.local_screen_gen,
+            remote_screen_gens: session.remote_screen_gens.clone(),
+        })
     }
 
     pub fn local_video_frame(&self) -> Option<VideoFrame> {
@@ -267,6 +398,18 @@ impl CallRegistry {
             .and_then(|s| s.remote_video_frames.get(user_id).cloned())
     }
 
+    pub fn local_screen_frame(&self) -> Option<VideoFrame> {
+        self.active_session
+            .as_ref()
+            .and_then(|s| s.local_screen_frame.clone())
+    }
+
+    pub fn remote_screen_frame(&self, user_id: &UserId) -> Option<VideoFrame> {
+        self.active_session
+            .as_ref()
+            .and_then(|s| s.remote_screen_frames.get(user_id).cloned())
+    }
+
     pub fn active_conversation_id(&self) -> Option<ConversationId> {
         self.active_session
             .as_ref()
@@ -274,11 +417,11 @@ impl CallRegistry {
     }
 }
 
-/// Thread-safe, read-only handle to active call state, video frames, and participant display names.
+/// Thread-safe, read-only handle to active call state, video/screen frames, and participant names.
 ///
-/// Designed to be shared with out-of-band call window UIs (e.g., popped-out windows from
-/// `streuen-chat-cli` or `streuen-chat-gui`) without holding a reference to `ChatApp` or locking
-/// `LocalStore` on the 60 Hz video frame polling hot path.
+/// Designed to be shared with out-of-band call window UIs (e.g., popped-out call or screen-share
+/// windows from `streuen-chat-cli` or `streuen-chat-gui`) without holding a reference to `ChatApp`
+/// or locking `LocalStore` on the 60 Hz frame polling hot path.
 #[derive(Clone)]
 pub struct CallReadHandle {
     local_user_id: UserId,
@@ -304,19 +447,29 @@ impl CallReadHandle {
     }
 
     /// Lightweight snapshot of active call metadata without cloning RGB buffers, paired with
-    /// `(local_video_gen, remote_video_gens)`. Locks only `CallRegistry`.
-    pub fn active_call_light(&self) -> Option<(ActiveCallSnapshot, u64, BTreeMap<UserId, u64>)> {
+    /// monotonic camera and screen-share generation counters. Locks only `CallRegistry`.
+    pub fn active_call_light(&self) -> Option<ActiveCallLight> {
         self.calls.lock().unwrap().snapshot_without_frames()
     }
 
-    /// Fetch the latest local video frame for the active call.
+    /// Fetch the latest local camera video frame for the active call.
     pub fn local_video_frame(&self) -> Option<VideoFrame> {
         self.calls.lock().unwrap().local_video_frame()
     }
 
-    /// Fetch the latest remote video frame for `user_id`.
+    /// Fetch the latest remote camera video frame for `user_id`.
     pub fn remote_video_frame(&self, user_id: &UserId) -> Option<VideoFrame> {
         self.calls.lock().unwrap().remote_video_frame(user_id)
+    }
+
+    /// Fetch the latest local screen-share preview frame for the active call.
+    pub fn local_screen_frame(&self) -> Option<VideoFrame> {
+        self.calls.lock().unwrap().local_screen_frame()
+    }
+
+    /// Fetch the latest remote screen-share frame for `user_id`.
+    pub fn remote_screen_frame(&self, user_id: &UserId) -> Option<VideoFrame> {
+        self.calls.lock().unwrap().remote_screen_frame(user_id)
     }
 
     /// Resolve a human-readable display name for `user_id` ("You", contact nickname,

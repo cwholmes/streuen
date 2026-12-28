@@ -15,7 +15,7 @@ pub mod gpui;
 #[cfg(all(feature = "yew", target_arch = "wasm32"))]
 pub mod yew;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -25,11 +25,19 @@ use streuen_chat::{ActiveCallSnapshot, CallParticipant, CallReadHandle, VideoFra
 use streuen_storage::UserId;
 use thiserror::Error;
 
-/// Format a concise live telemetry line for an active call (audio engine, TX/RX counters, relay stats).
+/// Format a concise live telemetry line for an active call (audio engine, TX/RX counters, screen share, relay stats).
 pub fn format_call_telemetry(call: &ActiveCallSnapshot) -> String {
+    let screen_suffix = if call.tx_screen_frames > 0 || call.rx_screen_frames > 0 {
+        format!(
+            " · Screen {}/{}",
+            call.tx_screen_frames, call.rx_screen_frames
+        )
+    } else {
+        String::new()
+    };
     if call.relayed_tx_packets > 0 || call.relayed_rx_packets > 0 {
         format!(
-            "Audio: {} · TX/RX Audio {}/{} · Video {}/{} · Relay TX/RX {}/{}",
+            "Audio: {} · TX/RX Audio {}/{} · Video {}/{}{screen_suffix} · Relay TX/RX {}/{}",
             call.audio_engine_status,
             call.tx_audio_packets,
             call.rx_audio_packets,
@@ -40,7 +48,7 @@ pub fn format_call_telemetry(call: &ActiveCallSnapshot) -> String {
         )
     } else {
         format!(
-            "Audio: {} · TX/RX Audio {}/{} · Video {}/{}",
+            "Audio: {} · TX/RX Audio {}/{} · Video {}/{}{screen_suffix}",
             call.audio_engine_status,
             call.tx_audio_packets,
             call.rx_audio_packets,
@@ -50,7 +58,7 @@ pub fn format_call_telemetry(call: &ActiveCallSnapshot) -> String {
     }
 }
 
-/// Format compact mute / deafen / video status badges for a call participant.
+/// Format compact mute / deafen / video / screen-share status badges for a call participant.
 pub fn format_participant_badges(participant: &CallParticipant) -> String {
     let mut badges = String::new();
     if participant.muted {
@@ -60,38 +68,54 @@ pub fn format_participant_badges(participant: &CallParticipant) -> String {
         badges.push_str("🔕 ");
     }
     if participant.video_enabled {
-        badges.push('📹');
+        badges.push_str("📹 ");
+    }
+    if participant.screen_sharing {
+        if participant.screen_share_audio {
+            badges.push_str("🖥🔊");
+        } else {
+            badges.push('🖥');
+        }
     }
     badges.trim_end().to_string()
 }
 
-/// Active call metadata paired with monotonic video frame generation counters.
+/// Active call metadata paired with monotonic camera & screen-share frame generation counters.
 ///
-/// UI backends compare generation numbers before calling [`CallDataSource::local_video_frame`]
-/// or [`CallDataSource::remote_video_frame`], avoiding unnecessary RGB buffer clones or
+/// UI backends compare generation numbers before calling [`CallDataSource::local_video_frame`],
+/// [`CallDataSource::remote_video_frame`], [`CallDataSource::local_screen_frame`], or
+/// [`CallDataSource::remote_screen_frame`], avoiding unnecessary RGB buffer clones or
 /// GPU texture uploads when frames have not changed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CallSnapshotWithGenerations {
     pub snapshot: ActiveCallSnapshot,
     pub local_video_gen: u64,
     pub remote_video_gens: BTreeMap<UserId, u64>,
+    pub local_screen_gen: u64,
+    pub remote_screen_gens: BTreeMap<UserId, u64>,
 }
 
-/// Read-only data provider supplying live call state, video frames, and participant names
-/// to a popped-out call window UI.
+/// Read-only data provider supplying live call state, video/screen frames, and participant names
+/// to a popped-out call window or dedicated screen-share window UI.
 pub trait CallDataSource: Send + Sync + 'static {
     /// Local user's root `UserId`.
     fn local_user_id(&self) -> UserId;
 
-    /// Lightweight snapshot of the currently active call plus video generation counters.
+    /// Lightweight snapshot of the currently active call plus video & screen generation counters.
     /// Returns `None` once the call has ended.
     fn active_call_light(&self) -> Option<CallSnapshotWithGenerations>;
 
     /// Latest local camera preview frame (call only when `local_video_gen` changes).
     fn local_video_frame(&self) -> Option<VideoFrame>;
 
-    /// Latest remote video frame for `user_id` (call only when `remote_video_gens[user_id]` changes).
+    /// Latest remote camera video frame for `user_id` (call only when `remote_video_gens[user_id]` changes).
     fn remote_video_frame(&self, user_id: &UserId) -> Option<VideoFrame>;
+
+    /// Latest local screen-share preview frame (call only when `local_screen_gen` changes).
+    fn local_screen_frame(&self) -> Option<VideoFrame>;
+
+    /// Latest remote screen-share frame for `user_id` (call only when `remote_screen_gens[user_id]` changes).
+    fn remote_screen_frame(&self, user_id: &UserId) -> Option<VideoFrame>;
 
     /// Resolve a human-readable display name for `user_id` (e.g., `"You"`, contact nickname, or short ID).
     fn resolve_display_name(&self, user_id: &UserId) -> String;
@@ -103,12 +127,13 @@ impl CallDataSource for CallReadHandle {
     }
 
     fn active_call_light(&self) -> Option<CallSnapshotWithGenerations> {
-        let (snapshot, local_video_gen, remote_video_gens) =
-            CallReadHandle::active_call_light(self)?;
+        let light = CallReadHandle::active_call_light(self)?;
         Some(CallSnapshotWithGenerations {
-            snapshot,
-            local_video_gen,
-            remote_video_gens,
+            snapshot: light.snapshot,
+            local_video_gen: light.local_video_gen,
+            remote_video_gens: light.remote_video_gens,
+            local_screen_gen: light.local_screen_gen,
+            remote_screen_gens: light.remote_screen_gens,
         })
     }
 
@@ -120,13 +145,21 @@ impl CallDataSource for CallReadHandle {
         CallReadHandle::remote_video_frame(self, user_id)
     }
 
+    fn local_screen_frame(&self) -> Option<VideoFrame> {
+        CallReadHandle::local_screen_frame(self)
+    }
+
+    fn remote_screen_frame(&self, user_id: &UserId) -> Option<VideoFrame> {
+        CallReadHandle::remote_screen_frame(self, user_id)
+    }
+
     fn resolve_display_name(&self, user_id: &UserId) -> String {
         CallReadHandle::resolve_display_name(self, user_id)
     }
 }
 
-/// Interactive commands triggered from a call window UI back to the host application.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Interactive commands triggered from a call window or screen-share window UI back to the host app.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CallCommand {
     /// Toggle local microphone mute.
     ToggleMute,
@@ -134,6 +167,20 @@ pub enum CallCommand {
     ToggleDeafen,
     /// Toggle local camera on/off (in video calls).
     ToggleVideo,
+    /// Ask the host application to open its Screen Share source picker.
+    OpenScreenSharePicker,
+    /// Stop the local user's active screen share.
+    StopScreenShare,
+    /// Start watching a remote participant's screen share.
+    WatchScreenShare(UserId),
+    /// Stop watching a remote participant's screen share.
+    StopWatchingScreenShare(UserId),
+    /// Mute or unmute a watched screen share's application audio.
+    ToggleScreenAudioMute(UserId),
+    /// Pop out a watched screen share into its own dedicated OS window (native GUI).
+    PopOutScreenShare(UserId),
+    /// A dedicated screen-share pop-out window was closed/docked back into the app.
+    ScreenShareWindowClosed(UserId),
     /// Leave/drop the active call completely.
     DropCall,
     /// The popped-out call window was closed/docked by the user (call remains active).
@@ -302,16 +349,191 @@ impl CallWindowConfig {
         theme: CallWindowTheme,
         dock_button_label: impl Into<String>,
     ) -> Self {
-        let is_video = call.channel_kind.supports_video();
+        let has_media = call.channel_kind.supports_video()
+            || call.local_screen_sharing
+            || !call.watched_screen_shares.is_empty()
+            || call.participants.iter().any(|p| p.screen_sharing);
         Self {
             title: format!("Streuen Call — {}{}", call.channel_kind.icon(), call.channel_name),
-            initial_width: if is_video { 980.0 } else { 680.0 },
-            initial_height: if is_video { 660.0 } else { 460.0 },
-            min_width: if is_video { 620.0 } else { 460.0 },
-            min_height: if is_video { 440.0 } else { 340.0 },
+            initial_width: if has_media { 1080.0 } else { 680.0 },
+            initial_height: if has_media { 700.0 } else { 460.0 },
+            min_width: if has_media { 640.0 } else { 460.0 },
+            min_height: if has_media { 460.0 } else { 340.0 },
             theme,
             dock_button_label: dock_button_label.into(),
         }
+    }
+}
+
+/// Configuration for a dedicated popped-out screen-share OS window targeting one participant.
+#[derive(Clone, Debug)]
+pub struct ScreenShareWindowConfig {
+    pub target_user_id: UserId,
+    pub title: String,
+    pub initial_width: f32,
+    pub initial_height: f32,
+    pub min_width: f32,
+    pub min_height: f32,
+    pub theme: CallWindowTheme,
+    pub start_fullscreen: bool,
+}
+
+impl ScreenShareWindowConfig {
+    pub fn for_sharer(
+        target_user_id: UserId,
+        sharer_name: &str,
+        share_label: Option<&str>,
+        theme: CallWindowTheme,
+    ) -> Self {
+        let suffix = share_label
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| format!(" — {s}"))
+            .unwrap_or_default();
+        Self {
+            target_user_id,
+            title: format!("Streuen Screen Share — {sharer_name}{suffix}"),
+            initial_width: 1200.0,
+            initial_height: 740.0,
+            min_width: 640.0,
+            min_height: 400.0,
+            theme,
+            start_fullscreen: false,
+        }
+    }
+}
+
+/// Backend trait for opening dedicated standalone OS windows for individual screen shares.
+pub trait ScreenShareWindowBackend {
+    type Context<'a>;
+
+    fn open_screen_share_window(
+        &mut self,
+        cx: Self::Context<'_>,
+        config: ScreenShareWindowConfig,
+        data_source: Arc<dyn CallDataSource>,
+        commands: Arc<dyn CallCommandSink>,
+    ) -> Result<Box<dyn CallWindowHandle>, CallWindowError>;
+}
+
+/// Lifecycle coordinator managing 0..N dedicated popped-out screen-share windows keyed by `UserId`.
+pub struct ScreenShareWindowController<B: ScreenShareWindowBackend> {
+    backend: B,
+    windows: HashMap<UserId, Box<dyn CallWindowHandle>>,
+}
+
+impl<B: ScreenShareWindowBackend> ScreenShareWindowController<B> {
+    pub fn new(backend: B) -> Self {
+        Self {
+            backend,
+            windows: HashMap::new(),
+        }
+    }
+
+    pub fn is_open(&self, user_id: &UserId) -> bool {
+        self.windows.get(user_id).is_some_and(|h| h.is_open())
+    }
+
+    pub fn any_open(&self) -> bool {
+        self.windows.values().any(|h| h.is_open())
+    }
+
+    pub fn pop_out(
+        &mut self,
+        cx: B::Context<'_>,
+        config: ScreenShareWindowConfig,
+        data_source: Arc<dyn CallDataSource>,
+        commands: Arc<dyn CallCommandSink>,
+    ) -> Result<PopOutOutcome, CallWindowError> {
+        let target = config.target_user_id.clone();
+        if let Some(handle) = self.windows.get(&target) {
+            if handle.is_open() {
+                handle.set_theme(config.theme);
+                handle.focus();
+                return Ok(PopOutOutcome::FocusedExisting);
+            }
+            self.windows.remove(&target);
+        }
+
+        if data_source.active_call_light().is_none() {
+            return Err(CallWindowError::NoActiveCall);
+        }
+
+        let handle = self
+            .backend
+            .open_screen_share_window(cx, config, data_source, commands)?;
+        self.windows.insert(target, handle);
+        Ok(PopOutOutcome::Opened)
+    }
+
+    pub fn set_theme(&self, theme: CallWindowTheme) {
+        for h in self.windows.values() {
+            if h.is_open() {
+                h.set_theme(theme);
+            }
+        }
+    }
+
+    pub fn dock(&mut self, user_id: &UserId) -> bool {
+        if let Some(handle) = self.windows.remove(user_id) {
+            let was_open = handle.is_open();
+            handle.close();
+            was_open
+        } else {
+            false
+        }
+    }
+
+    pub fn dock_all(&mut self) -> bool {
+        let mut closed_any = false;
+        for (_, handle) in self.windows.drain() {
+            if handle.is_open() {
+                closed_any = true;
+            }
+            handle.close();
+        }
+        closed_any
+    }
+
+    /// Reconcile open screen-share windows against the active call snapshot, closing windows
+    /// whose target stopped sharing or is no longer watched.
+    pub fn sync_active_call(&mut self, call: Option<&ActiveCallSnapshot>, local_uid: &UserId) -> bool {
+        let Some(call) = call else {
+            return self.dock_all();
+        };
+        let mut changed = false;
+        let to_remove: Vec<UserId> = self
+            .windows
+            .iter()
+            .filter_map(|(uid, handle)| {
+                if !handle.is_open() {
+                    return Some(uid.clone());
+                }
+                let still_valid = if uid == local_uid {
+                    call.local_screen_sharing
+                } else {
+                    call.watched_screen_shares.contains(uid)
+                        && call
+                            .participants
+                            .iter()
+                            .any(|p| &p.user_id == uid && p.screen_sharing)
+                };
+                (!still_valid).then(|| uid.clone())
+            })
+            .collect();
+
+        for uid in to_remove {
+            if let Some(handle) = self.windows.remove(&uid) {
+                handle.close();
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+impl<B: ScreenShareWindowBackend> Drop for ScreenShareWindowController<B> {
+    fn drop(&mut self) {
+        let _ = self.dock_all();
     }
 }
 
@@ -760,5 +982,109 @@ mod tests {
         assert!(controller.sync_has_active_call(false));
         assert!(!controller.is_open());
         assert_eq!(mock_state.close_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn screen_share_window_controller_lifecycle_and_auto_close() {
+        struct MockScreenBackend {
+            open_count: Arc<AtomicUsize>,
+            close_count: Arc<AtomicUsize>,
+            focus_count: Arc<AtomicUsize>,
+        }
+        struct MockScreenHandle {
+            open: Arc<AtomicBool>,
+            close_count: Arc<AtomicUsize>,
+            focus_count: Arc<AtomicUsize>,
+        }
+        impl CallWindowHandle for MockScreenHandle {
+            fn is_open(&self) -> bool {
+                self.open.load(Ordering::SeqCst)
+            }
+            fn focus(&self) {
+                self.focus_count.fetch_add(1, Ordering::SeqCst);
+            }
+            fn set_theme(&self, _theme: CallWindowTheme) {}
+            fn close(&self) {
+                if self.open.swap(false, Ordering::SeqCst) {
+                    self.close_count.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+        impl ScreenShareWindowBackend for MockScreenBackend {
+            type Context<'a> = ();
+            fn open_screen_share_window(
+                &mut self,
+                _cx: (),
+                _config: ScreenShareWindowConfig,
+                _data_source: Arc<dyn CallDataSource>,
+                _commands: Arc<dyn CallCommandSink>,
+            ) -> Result<Box<dyn CallWindowHandle>, CallWindowError> {
+                self.open_count.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(MockScreenHandle {
+                    open: Arc::new(AtomicBool::new(true)),
+                    close_count: self.close_count.clone(),
+                    focus_count: self.focus_count.clone(),
+                }))
+            }
+        }
+
+        let mut chat = ChatApp::with_storage_and_backend(
+            "Cody".into(),
+            "Test".into(),
+            Box::new(MemoryStorage::new()),
+            Box::new(NoopNetworkBackend),
+        )
+        .unwrap();
+        let (voice_id, _) = chat
+            .create_channel_with_kind("lounge".into(), ChannelKind::Voice)
+            .unwrap();
+        chat.join_call(voice_id).unwrap();
+        chat.start_external_screen_share("Display 1".into(), false)
+            .unwrap();
+        let screen_frame = streuen_chat::media::generate_test_pattern_frame(64, 36, 1, 10, false);
+        chat.push_external_screen_frame(screen_frame.clone());
+
+        let me = chat.user_id();
+        let open_count = Arc::new(AtomicUsize::new(0));
+        let close_count = Arc::new(AtomicUsize::new(0));
+        let focus_count = Arc::new(AtomicUsize::new(0));
+        let mut ctrl = ScreenShareWindowController::new(MockScreenBackend {
+            open_count: open_count.clone(),
+            close_count: close_count.clone(),
+            focus_count: focus_count.clone(),
+        });
+
+        let ds: Arc<dyn CallDataSource> = Arc::new(chat.call_read_handle());
+        assert_eq!(ds.local_screen_frame(), Some(screen_frame));
+
+        let sink: Arc<dyn CallCommandSink> = Arc::new(FnCommandSink::new(|_| {}));
+        let cfg = ScreenShareWindowConfig::for_sharer(
+            me.clone(),
+            "You",
+            Some("Display 1"),
+            CallWindowTheme::dark_default(),
+        );
+        assert_eq!(
+            ctrl.pop_out((), cfg.clone(), ds.clone(), sink.clone())
+                .unwrap(),
+            PopOutOutcome::Opened
+        );
+        assert!(ctrl.is_open(&me));
+        assert_eq!(open_count.load(Ordering::SeqCst), 1);
+
+        // Popping out the same user focuses existing window.
+        assert_eq!(
+            ctrl.pop_out((), cfg, ds, sink).unwrap(),
+            PopOutOutcome::FocusedExisting
+        );
+        assert_eq!(open_count.load(Ordering::SeqCst), 1);
+        assert_eq!(focus_count.load(Ordering::SeqCst), 1);
+
+        // Stopping screen share causes sync_active_call to auto-close the dedicated window.
+        chat.stop_screen_share().unwrap();
+        let snap = chat.active_call().unwrap();
+        assert!(ctrl.sync_active_call(Some(&snap), &me));
+        assert!(!ctrl.is_open(&me));
+        assert_eq!(close_count.load(Ordering::SeqCst), 1);
     }
 }

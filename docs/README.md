@@ -16,6 +16,7 @@
 | Build/lint/test commands, feature flags, lock ordering, module conventions | [development.md](./development.md) | [`Cargo.toml`](../Cargo.toml), [`crates/*/tests/`](../crates/) |
 | Completed milestones & remaining product work | [roadmap.md](./roadmap.md) | — |
 | Evaluated candidate upgrades (Opus, H.264, QUIC datagrams, SFU, etc.) | [future-improvements.md](./future-improvements.md) | — |
+| Feature design & implementation plans | [projects/screen-sharing.md](./projects/screen-sharing.md) | [`docs/projects/`](./projects/) |
 
 ## Crate READMEs
 

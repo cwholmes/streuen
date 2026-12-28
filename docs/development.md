@@ -40,12 +40,21 @@ Unit tests live in `#[cfg(test)]` blocks inside their owning modules; multi-node
 | :--- | :--- | :--- |
 | `streuen-storage` unit + `tests/integration.rs` | PQ crypto, `IdentityChain`, Merkle DAG, CRDT, mailboxes, `FileStorage` | Offline |
 | `streuen-chat` unit (`--lib`) | Wire codec, relay router, jitter buffer, DSP, tickets, `MediaKeyCache`, `InboundVideoDecoder`, `RotatingFileWriter` | Offline |
-| `streuen-chat --test custom_backend` | Full E2EE chat + media call over an in-memory custom `NetworkBackend` (`--no-default-features`) | Offline |
+| `streuen-chat --test custom_backend` | Full E2EE chat + voice/video/screen-share call (with opt-in subscription & app audio) over an in-memory custom `NetworkBackend` (`--no-default-features`) | Offline |
 | `streuen-chat --test p2p_sync` | Live multi-node `Libp2pBackend` DM/channel sync, PQ E2EE, pairing, revocation | Local TCP/QUIC loopback |
 | `streuen-chat --test p2p_calls` | Live 2-peer and 3-peer relayed E2EE calls over persistent media streams | Local TCP/QUIC loopback |
-| `streuen-call-ui --features gpui` | `CallWindowController` lifecycle + `RenderImage` conversion | Offline (`NoopNetworkBackend`) |
+| `streuen-call-ui --features gpui` | `CallWindowController` + `ScreenShareWindowController` lifecycle + `RenderImage` conversion | Offline (`NoopNetworkBackend`) |
 | `streuen-chat-gui` | Theme persistence + palette contrast | Offline |
-| `streuen-chat-cli --test ui_workflows` | Full TUI navigation, modals, call controls, pop-out window routing, half-block guard | Offline (`NoopNetworkBackend`) |
+| `streuen-chat-cli --test ui_workflows` | Full TUI navigation, modals, call & screen-share picker controls, pop-out window routing, half-block guard | Offline (`NoopNetworkBackend`) |
+
+---
+
+## Native Screen Sharing Runtime Notes
+
+- **macOS (12.3+ video, 13.0+ per-app audio):** Uses `ScreenCaptureKit` compiled from `crates/chat/native/macos_screen.m` via `build.rs`. Requires **Screen & System Audio Recording** permission in System Settings.
+- **Windows (10 20348+ / 11 for per-app audio):** Uses `Windows.Graphics.Capture` (D3D11) and WASAPI Process Loopback via the `windows` crate.
+- **Linux X11:** Pure-Rust `x11rb` (`XRandR` + EWMH) with PulseAudio/PipeWire-Pulse (`pactl` + `parec` from `pulseaudio-utils`) for per-application audio.
+- **Linux Wayland:** Pure-Rust `ashpd` (`org.freedesktop.portal.ScreenCast`) + PipeWire via `gst-launch-1.0` (`gstreamer1.0-pipewire` / `gstreamer1.0-plugins-base`), plus `pactl` + `parec` for per-application audio.
 
 ---
 

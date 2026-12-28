@@ -125,6 +125,39 @@ pub(super) fn render_global_active_call_bar(
 
     spans.push(Span::raw(" "));
     spans.push(Span::styled(
+        if call.local_screen_sharing {
+            " [Ctrl+E] 🖥 SHARING "
+        } else {
+            " [Ctrl+E] 🖥 SHARE "
+        },
+        if call.local_screen_sharing {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::LightCyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::White).bg(Color::DarkGray)
+        },
+    ));
+
+    let sharing_peers = call
+        .participants
+        .iter()
+        .filter(|p| p.screen_sharing)
+        .count();
+    if sharing_peers > 0 && !call.local_screen_sharing {
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(
+            format!(" [w] 🖥 {sharing_peers} LIVE "),
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    spans.push(Span::raw(" "));
+    spans.push(Span::styled(
         if call_window_open {
             " [Ctrl+O] ↗ WINDOW "
         } else {

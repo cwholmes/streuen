@@ -234,6 +234,7 @@ pub(crate) fn start_node_engine(
     let local_peer_id = keypair.public().to_peer_id();
     let (audio_lifecycle_tx, audio_lifecycle_rx) = mpsc::unbounded();
     let (video_lifecycle_tx, video_lifecycle_rx) = mpsc::unbounded();
+    let (screen_lifecycle_tx, screen_lifecycle_rx) = mpsc::unbounded();
 
     let started = backend.start(
         NetworkConfig {
@@ -242,6 +243,7 @@ pub(crate) fn start_node_engine(
         MediaStreamSinks {
             audio_tx: audio_lifecycle_tx,
             video_tx: video_lifecycle_tx,
+            screen_tx: screen_lifecycle_tx,
         },
     )?;
 
@@ -262,6 +264,7 @@ pub(crate) fn start_node_engine(
         started.handle.clone(),
         audio_lifecycle_rx,
         video_lifecycle_rx,
+        screen_lifecycle_rx,
     );
 
     let state = EngineState {

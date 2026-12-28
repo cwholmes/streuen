@@ -2,8 +2,18 @@
 
 mod codec;
 mod dsp;
+#[cfg(all(not(target_arch = "wasm32"), target_os = "linux"))]
+mod linux_audio;
+#[cfg(all(not(target_arch = "wasm32"), target_os = "linux"))]
+mod linux_screen;
+#[cfg(all(not(target_arch = "wasm32"), target_os = "linux"))]
+mod linux_wayland;
+#[cfg(all(not(target_arch = "wasm32"), target_os = "linux"))]
+mod linux_x11;
 #[cfg(all(not(target_arch = "wasm32"), target_os = "macos"))]
 mod macos_av;
+#[cfg(all(not(target_arch = "wasm32"), target_os = "macos"))]
+mod macos_screen;
 mod mixer;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_audio;
@@ -11,17 +21,21 @@ mod native_audio;
 mod native_call;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_video;
+pub mod screen;
 #[cfg(all(target_arch = "wasm32", feature = "web-media"))]
 pub mod web;
+#[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
+mod windows_screen;
 
 pub use codec::{
-    decode_mulaw_f32, decode_video_frame_jpeg, encode_mulaw_f32, encode_video_frame_for_wire,
-    encode_video_frame_jpeg, generate_test_pattern_frame, jpeg_quality_for_bitrate,
-    linear_to_mulaw, mirror_video_frame, mulaw_to_linear, pcm_rms_to_level, resample_mono,
+    decode_mulaw_f32, decode_video_frame_jpeg, encode_mulaw_f32, encode_screen_frame_for_wire,
+    encode_screen_frame_jpeg, encode_video_frame_for_wire, encode_video_frame_jpeg,
+    generate_test_pattern_frame, jpeg_quality_for_bitrate, linear_to_mulaw, mirror_video_frame,
+    mulaw_to_linear, pcm_rms_to_level, resample_mono, screen_jpeg_quality_for_bitrate,
 };
 pub use dsp::{AudioCaptureDsp, ProcessedAudioFrame};
 pub use mixer::{
-    AudioMixer, DEFAULT_JITTER_MAX_BUFFER_MS, DEFAULT_JITTER_MAX_DELAY_MS,
+    AudioMixer, AudioTrack, DEFAULT_JITTER_MAX_BUFFER_MS, DEFAULT_JITTER_MAX_DELAY_MS,
     DEFAULT_JITTER_MIN_DELAY_MS, JitterBufferStats,
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -30,6 +44,14 @@ pub use native_audio::{NativeMicTestHandle, play_speaker_test_tone};
 pub use native_call::NativeCallMediaHandle;
 #[cfg(not(target_arch = "wasm32"))]
 pub use native_video::NativeCameraTestHandle;
+#[cfg(not(target_arch = "wasm32"))]
+pub use screen::NativeScreenShareHandle;
+pub use screen::{
+    AppAudioSource, ScreenCaptureError, ScreenPermissionStatus, ScreenShareConfig,
+    ScreenShareSource, ScreenShareTargetKind, enumerate_app_audio_sources,
+    enumerate_screen_share_sources, fit_dimensions, request_screen_permission,
+    scale_bgra_fit_to_rgb24, screen_permission_status,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -83,6 +105,14 @@ pub enum OutboundMediaEvent {
         level: u8,
     },
     VideoFrame(VideoFrame),
+    ScreenVideoFrame(VideoFrame),
+    ScreenAudioFrame {
+        mulaw_bytes: Vec<u8>,
+        sample_rate_hz: u32,
+    },
+    ScreenShareEnded {
+        reason: String,
+    },
 }
 
 /// Enumerate available audio input, audio output, and video input devices on this platform.

@@ -1,11 +1,14 @@
 use std::sync::Arc;
 
 use gpui::{Context, Window};
+#[cfg(not(target_arch = "wasm32"))]
+use streuen_call_ui::ScreenShareWindowConfig;
 use streuen_call_ui::{
     CallCommandSink, CallDataSource, CallWindowConfig, CallWindowTheme, FnCommandSink,
     PopOutOutcome,
 };
-use streuen_storage::{ConversationId, MediaSettings};
+use streuen_chat::ScreenShareConfig;
+use streuen_storage::{ConversationId, MediaSettings, UserId};
 
 use super::StreuenApp;
 
@@ -30,6 +33,12 @@ impl StreuenApp {
         match self.chat_app.drop_call() {
             Ok(_) => {
                 self.call_window.dock();
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.screen_share_windows.dock_all();
+                }
+                self.fullscreen_screen_share = None;
+                self.fullscreen_entered_os = false;
                 self.refresh_snapshot(&[]);
                 self.status_message = "Dropped from call".to_string();
             }
@@ -42,18 +51,221 @@ impl StreuenApp {
         self.call_window.is_open()
     }
 
+    pub fn is_screen_share_popped_out(&self, user_id: &UserId) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.screen_share_windows.is_open(user_id)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = user_id;
+            false
+        }
+    }
+
+    pub fn start_screen_share(&mut self, config: ScreenShareConfig, cx: &mut Context<Self>) {
+        let label = config.label.clone();
+        match self.chat_app.start_screen_share(config) {
+            Ok(_) => {
+                self.refresh_snapshot(&[]);
+                self.status_message = format!("Sharing screen: {label}");
+            }
+            Err(e) => {
+                self.status_message = format!("Screen share failed: {e}");
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn stop_screen_share(&mut self, cx: &mut Context<Self>) {
+        match self.chat_app.stop_screen_share() {
+            Ok(_) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let me = self.local_user_id.clone();
+                    self.screen_share_windows.dock(&me);
+                }
+                if self.fullscreen_screen_share.as_ref() == Some(&self.local_user_id) {
+                    self.fullscreen_screen_share = None;
+                }
+                self.refresh_snapshot(&[]);
+                self.status_message = "Stopped screen sharing".to_string();
+            }
+            Err(e) => self.status_message = format!("Stop screen share failed: {e}"),
+        }
+        cx.notify();
+    }
+
+    pub fn watch_screen_share(&mut self, user_id: UserId, cx: &mut Context<Self>) {
+        let name = self.resolve_name(&user_id);
+        match self.chat_app.watch_screen_share(user_id) {
+            Ok(_) => {
+                self.refresh_snapshot(&[]);
+                self.status_message = format!("Watching {name}'s screen share");
+            }
+            Err(e) => self.status_message = format!("Watch screen share failed: {e}"),
+        }
+        cx.notify();
+    }
+
+    pub fn stop_watching_screen_share(&mut self, user_id: &UserId, cx: &mut Context<Self>) {
+        let name = self.resolve_name(user_id);
+        match self.chat_app.stop_watching_screen_share(user_id) {
+            Ok(_) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.screen_share_windows.dock(user_id);
+                }
+                if self.fullscreen_screen_share.as_ref() == Some(user_id) {
+                    self.fullscreen_screen_share = None;
+                }
+                self.refresh_snapshot(&[]);
+                self.status_message = format!("Stopped watching {name}'s screen share");
+            }
+            Err(e) => self.status_message = format!("Stop watching failed: {e}"),
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_screen_share_audio_mute(&mut self, user_id: &UserId, cx: &mut Context<Self>) {
+        let name = self.resolve_name(user_id);
+        match self.chat_app.toggle_screen_share_audio_mute(user_id) {
+            Ok(muted) => {
+                self.refresh_snapshot(&[]);
+                self.status_message = if muted {
+                    format!("Muted {name}'s shared application audio")
+                } else {
+                    format!("Unmuted {name}'s shared application audio")
+                };
+            }
+            Err(e) => self.status_message = format!("Screen audio mute toggle failed: {e}"),
+        }
+        cx.notify();
+    }
+
+    pub fn pop_out_screen_share(
+        &mut self,
+        user_id: UserId,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.fullscreen_screen_share.as_ref() == Some(&user_id) {
+            if let Some(win) = window {
+                self.exit_fullscreen_screen_share(win, cx);
+            } else {
+                self.fullscreen_screen_share = None;
+                self.fullscreen_entered_os = false;
+            }
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(light) = self.chat_app.active_call_light() else {
+                self.status_message = "Join a call first to pop out a screen share".to_string();
+                cx.notify();
+                return;
+            };
+            let call = &light.snapshot;
+            let sharer_name = self.resolve_name(&user_id);
+            let share_label = if user_id == self.local_user_id {
+                call.local_screen_share_label.clone()
+            } else {
+                call.participants
+                    .iter()
+                    .find(|p| p.user_id == user_id && p.screen_sharing)
+                    .and_then(|p| p.screen_share_label.clone())
+            };
+            let theme = CallWindowTheme::from(self.palette(cx));
+            let config = ScreenShareWindowConfig::for_sharer(
+                user_id.clone(),
+                &sharer_name,
+                share_label.as_deref(),
+                theme,
+            );
+            let data_source: Arc<dyn CallDataSource> = Arc::new(self.chat_app.call_read_handle());
+            let cmd_tx = self.call_window_cmd_tx.clone();
+            let commands: Arc<dyn CallCommandSink> = Arc::new(FnCommandSink::new(move |cmd| {
+                let _ = cmd_tx.send(cmd);
+            }));
+
+            match self
+                .screen_share_windows
+                .pop_out(cx, config, data_source, commands)
+            {
+                Ok(PopOutOutcome::Opened) => {
+                    self.status_message =
+                        format!("Popped out {sharer_name}'s screen share into its own window");
+                }
+                Ok(PopOutOutcome::FocusedExisting) => {
+                    self.status_message =
+                        format!("Focused {sharer_name}'s screen share window");
+                }
+                Err(e) => {
+                    self.status_message = format!("Failed to pop out screen share: {e}");
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = user_id;
+            self.status_message =
+                "Separate OS screen share windows are native desktop only".to_string();
+        }
+        cx.notify();
+    }
+
+    pub fn dock_screen_share_window(&mut self, user_id: &UserId, cx: &mut Context<Self>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.screen_share_windows.dock(user_id) {
+            let name = self.resolve_name(user_id);
+            self.status_message = format!("Docked {name}'s screen share back into main window");
+            let _ = self.refresh_live_media_only();
+            cx.notify();
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (user_id, cx);
+        }
+    }
+
+    pub fn enter_fullscreen_screen_share(
+        &mut self,
+        user_id: UserId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.fullscreen_screen_share = Some(user_id);
+        if !window.is_fullscreen() {
+            window.toggle_fullscreen();
+            self.fullscreen_entered_os = true;
+        } else {
+            self.fullscreen_entered_os = false;
+        }
+        cx.notify();
+    }
+
+    pub fn exit_fullscreen_screen_share(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.fullscreen_screen_share.take().is_some() {
+            if self.fullscreen_entered_os && window.is_fullscreen() {
+                window.toggle_fullscreen();
+            }
+            self.fullscreen_entered_os = false;
+            cx.notify();
+        }
+    }
+
     pub fn pop_out_call(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(not(target_arch = "wasm32"))]
         let _ = window;
 
-        let Some((snap, _, _)) = self.chat_app.active_call_light() else {
+        let Some(light) = self.chat_app.active_call_light() else {
             self.status_message = "Join a voice or video call first to pop it out".to_string();
             cx.notify();
             return;
         };
 
         let theme = CallWindowTheme::from(self.palette(cx));
-        let config = CallWindowConfig::for_call(&snap, theme, "Dock to App");
+        let config = CallWindowConfig::for_call(&light.snapshot, theme, "Dock to App");
         let data_source: Arc<dyn CallDataSource> = Arc::new(self.chat_app.call_read_handle());
         let cmd_tx = self.call_window_cmd_tx.clone();
         let commands: Arc<dyn CallCommandSink> = Arc::new(FnCommandSink::new(move |cmd| {

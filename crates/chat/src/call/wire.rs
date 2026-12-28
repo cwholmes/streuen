@@ -12,11 +12,43 @@ pub const MAX_MEDIA_WIRE_FRAME_BYTES: usize = 2 * 1024 * 1024;
 /// Binary framing format version for `/streuen/media-audio/0.1.0` and `/streuen/media-video/0.1.0`.
 const MEDIA_WIRE_VERSION: u8 = 1;
 
-/// Independent transport lane separating voice from video to eliminate head-of-line blocking.
+/// Independent transport lane separating voice, camera video, and screen share video
+/// to eliminate head-of-line blocking and queue eviction across media classes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum MediaLane {
     Audio,
     Video,
+    Screen,
+}
+
+/// Logical per-peer media track with independent sequence numbering and deduplication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum MediaTrack {
+    VoiceAudio,
+    ScreenAudio,
+    CameraVideo,
+    ScreenVideo,
+}
+
+impl MediaTrack {
+    pub fn lane(self) -> MediaLane {
+        match self {
+            Self::VoiceAudio | Self::ScreenAudio => MediaLane::Audio,
+            Self::CameraVideo => MediaLane::Video,
+            Self::ScreenVideo => MediaLane::Screen,
+        }
+    }
+
+    /// Returns `true` for independent keyframe video tracks where stale out-of-order frames
+    /// must be dropped to avoid flicker.
+    pub fn is_video(self) -> bool {
+        matches!(self, Self::CameraVideo | Self::ScreenVideo)
+    }
+
+    /// Returns `true` for screen-share tracks (governed by opt-in viewer subscriptions).
+    pub fn is_screen(self) -> bool {
+        matches!(self, Self::ScreenVideo | Self::ScreenAudio)
+    }
 }
 
 /// Wire-level call signaling action sent between channel peers over `/streuen/sync/0.1.0`.
@@ -29,6 +61,18 @@ pub enum CallSignalAction {
         /// Subset of call peers this device is directly connected to (enables topology-aware relaying).
         #[serde(default)]
         direct_peers: Vec<PeerId>,
+        /// Whether this participant is currently sharing a monitor or application screen.
+        #[serde(default)]
+        screen_sharing: bool,
+        /// Whether this participant is also sharing per-application audio with their screen share.
+        #[serde(default)]
+        screen_share_audio: bool,
+        /// Human-readable label of the shared monitor or application (e.g., `"Monitor 1"` or `"Firefox"`).
+        #[serde(default)]
+        screen_share_label: Option<String>,
+        /// Device PeerIds whose screen shares this participant is currently watching.
+        #[serde(default)]
+        watching_screen_shares: Vec<PeerId>,
     },
     Leave,
     StateUpdate {
@@ -40,6 +84,18 @@ pub enum CallSignalAction {
         /// Updated subset of call peers this device is directly connected to.
         #[serde(default)]
         direct_peers: Vec<PeerId>,
+        /// Whether this participant is currently sharing a monitor or application screen.
+        #[serde(default)]
+        screen_sharing: bool,
+        /// Whether this participant is also sharing per-application audio with their screen share.
+        #[serde(default)]
+        screen_share_audio: bool,
+        /// Human-readable label of the shared monitor or application.
+        #[serde(default)]
+        screen_share_label: Option<String>,
+        /// Device PeerIds whose screen shares this participant is currently watching.
+        #[serde(default)]
+        watching_screen_shares: Vec<PeerId>,
     },
     QueryState,
     /// Relayed call roster synchronization pushed by an intermediate call member so NAT-blocked
@@ -54,18 +110,30 @@ pub enum CallSignalAction {
 pub enum EncryptedMediaKind {
     /// 8-bit G.711 μ-law compressed mono voice audio at `sample_rate_hz`.
     AudioMulaw { sample_rate_hz: u32 },
-    /// Compact RGB24 video frame (`width * height * 3` bytes) for low-latency P2P preview.
+    /// Compact RGB24 camera frame (`width * height * 3` bytes) for low-latency P2P preview.
     VideoRgb { width: u16, height: u16 },
-    /// JPEG-compressed RGB video frame for crisp, bandwidth-efficient P2P video calls.
+    /// JPEG-compressed RGB camera frame for crisp, bandwidth-efficient P2P video calls.
     VideoJpeg { width: u16, height: u16 },
+    /// JPEG-compressed RGB screen-share frame transmitted on the dedicated screen lane.
+    ScreenVideoJpeg { width: u16, height: u16 },
+    /// Raw RGB24 screen-share frame fallback transmitted on the dedicated screen lane.
+    ScreenVideoRgb { width: u16, height: u16 },
+    /// 8-bit G.711 μ-law compressed mono application audio accompanying a screen share.
+    ScreenAudioMulaw { sample_rate_hz: u32 },
 }
 
 impl EncryptedMediaKind {
-    pub fn lane(&self) -> MediaLane {
+    pub fn track(&self) -> MediaTrack {
         match self {
-            Self::AudioMulaw { .. } => MediaLane::Audio,
-            Self::VideoRgb { .. } | Self::VideoJpeg { .. } => MediaLane::Video,
+            Self::AudioMulaw { .. } => MediaTrack::VoiceAudio,
+            Self::ScreenAudioMulaw { .. } => MediaTrack::ScreenAudio,
+            Self::VideoRgb { .. } | Self::VideoJpeg { .. } => MediaTrack::CameraVideo,
+            Self::ScreenVideoRgb { .. } | Self::ScreenVideoJpeg { .. } => MediaTrack::ScreenVideo,
         }
+    }
+
+    pub fn lane(&self) -> MediaLane {
+        self.track().lane()
     }
 }
 
@@ -143,6 +211,10 @@ impl MediaFrameWire {
         self.media_kind.lane()
     }
 
+    pub fn track(&self) -> MediaTrack {
+        self.media_kind.track()
+    }
+
     /// Encode this frame into a compact big-endian binary payload (without outer length prefix).
     pub fn encode_binary(&self) -> Result<Vec<u8>, String> {
         let conv_bytes = self.conversation_id.as_str().as_bytes();
@@ -173,6 +245,20 @@ impl MediaFrameWire {
                 buf.push(2u8);
                 buf.extend_from_slice(&width.to_be_bytes());
                 buf.extend_from_slice(&height.to_be_bytes());
+            }
+            EncryptedMediaKind::ScreenVideoJpeg { width, height } => {
+                buf.push(3u8);
+                buf.extend_from_slice(&width.to_be_bytes());
+                buf.extend_from_slice(&height.to_be_bytes());
+            }
+            EncryptedMediaKind::ScreenVideoRgb { width, height } => {
+                buf.push(4u8);
+                buf.extend_from_slice(&width.to_be_bytes());
+                buf.extend_from_slice(&height.to_be_bytes());
+            }
+            EncryptedMediaKind::ScreenAudioMulaw { sample_rate_hz } => {
+                buf.push(5u8);
+                buf.extend_from_slice(&sample_rate_hz.to_be_bytes());
             }
         }
         buf.push(self.hop_count);
@@ -210,6 +296,17 @@ impl MediaFrameWire {
             2 => EncryptedMediaKind::VideoJpeg {
                 width: r.read_u16()?,
                 height: r.read_u16()?,
+            },
+            3 => EncryptedMediaKind::ScreenVideoJpeg {
+                width: r.read_u16()?,
+                height: r.read_u16()?,
+            },
+            4 => EncryptedMediaKind::ScreenVideoRgb {
+                width: r.read_u16()?,
+                height: r.read_u16()?,
+            },
+            5 => EncryptedMediaKind::ScreenAudioMulaw {
+                sample_rate_hz: r.read_u32()?,
             },
             other => return Err(format!("unknown media kind tag {other}")),
         };
@@ -267,6 +364,18 @@ pub struct CallParticipantWire {
     /// Call peers directly connected to this participant (used to avoid redundant relaying).
     #[serde(default)]
     pub direct_peers: Vec<PeerId>,
+    /// Whether this participant is currently sharing their screen.
+    #[serde(default)]
+    pub screen_sharing: bool,
+    /// Whether this participant is also sharing application audio with their screen share.
+    #[serde(default)]
+    pub screen_share_audio: bool,
+    /// Human-readable label of the shared monitor or application.
+    #[serde(default)]
+    pub screen_share_label: Option<String>,
+    /// Device PeerIds whose screen shares this participant is actively watching.
+    #[serde(default)]
+    pub watching_screen_shares: Vec<PeerId>,
 }
 
 impl From<CallParticipant> for CallParticipantWire {
@@ -282,6 +391,10 @@ impl From<CallParticipant> for CallParticipantWire {
             audio_level: p.audio_level,
             joined_at_ms: p.joined_at_ms,
             direct_peers: p.direct_peers,
+            screen_sharing: p.screen_sharing,
+            screen_share_audio: p.screen_share_audio,
+            screen_share_label: p.screen_share_label,
+            watching_screen_shares: p.watching_screen_shares,
         }
     }
 }
@@ -300,6 +413,10 @@ impl From<CallParticipantWire> for CallParticipant {
             joined_at_ms: w.joined_at_ms,
             last_seen_ms: now_ms(),
             direct_peers: w.direct_peers,
+            screen_sharing: w.screen_sharing,
+            screen_share_audio: w.screen_share_audio,
+            screen_share_label: w.screen_share_label,
+            watching_screen_shares: w.watching_screen_shares,
         }
     }
 }
@@ -317,6 +434,15 @@ pub fn media_packet_aad(
         EncryptedMediaKind::VideoRgb { width, height } => format!("video:{width}x{height}"),
         EncryptedMediaKind::VideoJpeg { width, height } => {
             format!("video-jpeg:{width}x{height}")
+        }
+        EncryptedMediaKind::ScreenVideoJpeg { width, height } => {
+            format!("screen-video-jpeg:{width}x{height}")
+        }
+        EncryptedMediaKind::ScreenVideoRgb { width, height } => {
+            format!("screen-video:{width}x{height}")
+        }
+        EncryptedMediaKind::ScreenAudioMulaw { sample_rate_hz } => {
+            format!("screen-audio:{sample_rate_hz}")
         }
     };
     format!(
@@ -361,7 +487,7 @@ mod tests {
         assert_eq!(MediaFrameWire::decode_binary(&enc_a).unwrap(), audio);
 
         let video = MediaFrameWire {
-            conversation_id: conv,
+            conversation_id: conv.clone(),
             origin_peer_id: origin,
             hop_count: 0,
             max_hops: 2,
@@ -379,6 +505,47 @@ mod tests {
         assert_eq!(video.lane(), MediaLane::Video);
         let enc_v = video.encode_binary().unwrap();
         assert_eq!(MediaFrameWire::decode_binary(&enc_v).unwrap(), video);
+
+        let screen_v = MediaFrameWire {
+            conversation_id: conv.clone(),
+            origin_peer_id: origin,
+            hop_count: 0,
+            max_hops: 2,
+            media_kind: EncryptedMediaKind::ScreenVideoJpeg {
+                width: 1280,
+                height: 720,
+            },
+            sequence: 101,
+            epoch: 3,
+            key_id,
+            nonce: [5u8; 12],
+            salt: [6u8; 16],
+            ciphertext: vec![0xFF, 0xD8, 0x11, 0x22, 0xFF, 0xD9],
+        };
+        assert_eq!(screen_v.lane(), MediaLane::Screen);
+        assert_eq!(screen_v.track(), MediaTrack::ScreenVideo);
+        let enc_sv = screen_v.encode_binary().unwrap();
+        assert_eq!(MediaFrameWire::decode_binary(&enc_sv).unwrap(), screen_v);
+
+        let screen_a = MediaFrameWire {
+            conversation_id: conv,
+            origin_peer_id: origin,
+            hop_count: 0,
+            max_hops: 2,
+            media_kind: EncryptedMediaKind::ScreenAudioMulaw {
+                sample_rate_hz: 16_000,
+            },
+            sequence: 102,
+            epoch: 3,
+            key_id,
+            nonce: [8u8; 12],
+            salt: [9u8; 16],
+            ciphertext: vec![0x10, 0x20, 0x30],
+        };
+        assert_eq!(screen_a.lane(), MediaLane::Audio);
+        assert_eq!(screen_a.track(), MediaTrack::ScreenAudio);
+        let enc_sa = screen_a.encode_binary().unwrap();
+        assert_eq!(MediaFrameWire::decode_binary(&enc_sa).unwrap(), screen_a);
 
         // Truncated payloads fail cleanly.
         assert!(MediaFrameWire::decode_binary(&enc_v[..10]).is_err());

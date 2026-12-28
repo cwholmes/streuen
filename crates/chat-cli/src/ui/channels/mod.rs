@@ -11,7 +11,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, List, ListItem, Paragraph, Widget},
 };
-use streuen_chat::{ActiveCallSnapshot, CallParticipant};
+use streuen_chat::{ActiveCallSnapshot, AppAudioSource, CallParticipant, ScreenShareSource};
 use streuen_storage::{
     ChannelInfo, ChannelKind, ContactRecord, ConversationId, MessageBlock, UserId,
 };
@@ -22,7 +22,7 @@ use crate::ui::input::TextInput;
 use crate::ui::widgets::PaneFocus;
 
 use self::call_stage::{CallStageContext, render_call_stage_panel};
-use self::modals::{ChannelModal, render_channel_modal};
+use self::modals::{ChannelModal, WatchableSharer, render_channel_modal};
 
 pub struct Channels {
     local_user_id: UserId,
@@ -88,14 +88,20 @@ impl Channels {
                 ChannelModal::InviteDmUser { .. } => {
                     "j/k: Select DM Contact  Enter: Send Invite  Esc: Cancel"
                 }
+                ChannelModal::ScreenSharePicker { .. } => {
+                    "j/k: Select  Tab: Monitors/Apps  Space: App Audio  Enter: Share  Esc: Cancel"
+                }
+                ChannelModal::WatchScreenShare { .. } => {
+                    "j/k: Select Sharer  Enter: Watch in Call Window  Esc: Cancel"
+                }
             }
         } else if self.focus == PaneFocus::Composer {
             "Enter: Send  Esc/Tab: Sidebar  PgUp/PgDn: Scroll  Ctrl+N: New  Ctrl+I: Invite"
         } else if self.active_call.is_some() {
             if self.call_window_open {
-                "j/k: Select  o: Focus Call Window  O: Close Window  u: Mute  f: Deafen  v: Video  x: Drop  Enter: Chat"
+                "j/k: Select  s: Share  w: Watch  o: Focus Window  O: Close  u: Mute  f: Deafen  v: Video  x: Drop"
             } else {
-                "j/k: Select  o: Pop Out Call  x: Drop Call  u: Mute  f: Deafen  v: Video  n: New  i: Invite  Enter: Chat"
+                "j/k: Select  s: Share  w: Watch  o: Pop Out  u: Mute  f: Deafen  v: Video  x: Drop  Enter: Chat"
             }
         } else if self
             .selected_channel()
@@ -142,6 +148,82 @@ impl Channels {
         }
     }
 
+    pub fn open_screen_share_picker(
+        &mut self,
+        sources: Vec<ScreenShareSource>,
+        app_audio_sources: Vec<AppAudioSource>,
+        default_audio: bool,
+        error: Option<String>,
+    ) {
+        let default_tab = if sources.iter().any(|s| s.kind.is_monitor()) {
+            0
+        } else {
+            1
+        };
+        self.modal = Some(ChannelModal::ScreenSharePicker {
+            active_tab: default_tab,
+            sources,
+            app_audio_sources,
+            selected_idx: 0,
+            share_audio: default_audio,
+            selected_audio_app: 0,
+            error,
+        });
+    }
+
+    pub fn update_screen_share_picker_sources(
+        &mut self,
+        sources: Vec<ScreenShareSource>,
+        app_audio_sources: Vec<AppAudioSource>,
+        error: Option<String>,
+    ) {
+        if let Some(ChannelModal::ScreenSharePicker {
+            sources: cur_sources,
+            app_audio_sources: cur_audio,
+            selected_idx,
+            selected_audio_app,
+            error: cur_err,
+            ..
+        }) = &mut self.modal
+        {
+            *cur_sources = sources;
+            *cur_audio = app_audio_sources;
+            *selected_idx = 0;
+            *selected_audio_app = 0;
+            *cur_err = error;
+        }
+    }
+
+    pub fn open_watch_screen_share_picker(&mut self) -> Option<UserId> {
+        let call = self.active_call.as_ref()?;
+        let sharers: Vec<WatchableSharer> = call
+            .participants
+            .iter()
+            .filter(|p| p.user_id != self.local_user_id && p.screen_sharing)
+            .map(|p| WatchableSharer {
+                user_id: p.user_id.clone(),
+                display_name: resolve_name(&p.user_id, &self.local_user_id, &self.nicknames),
+                label: p
+                    .screen_share_label
+                    .clone()
+                    .unwrap_or_else(|| "Screen".to_string()),
+                has_audio: p.screen_share_audio,
+                watching: call.watched_screen_shares.contains(&p.user_id),
+            })
+            .collect();
+        if sharers.is_empty() {
+            return None;
+        }
+        if sharers.len() == 1 {
+            return Some(sharers[0].user_id.clone());
+        }
+        self.modal = Some(ChannelModal::WatchScreenShare {
+            sharers,
+            selected_idx: 0,
+        });
+        None
+    }
+
     pub fn set_call_window_open(&mut self, open: bool) {
         self.call_window_open = open;
     }
@@ -170,7 +252,7 @@ impl Channels {
             self.nicknames.insert(c.user_id.clone(), c.nickname.clone());
         }
 
-        self.active_call = chat_app.active_call_light().map(|(s, _, _)| s);
+        self.active_call = chat_app.active_call_light().map(|l| l.snapshot);
         self.members_by_channel.clear();
         self.messages_by_channel.clear();
         self.call_participants_by_channel.clear();

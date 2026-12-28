@@ -108,6 +108,6 @@ Hot-path media encryption/decryption uses `RwLock<MediaKeyCache>` and never acqu
 | **Transports (`Libp2pBackend`)** | QUIC v1, TCP + Noise + Yamux, DNS, Relay Client | WebRTC (`webrtc-websys`), WebSocket + Noise + Yamux, Relay Client |
 | **Discovery / NAT** | mDNS, UPnP, AutoNAT, DCUtR, Kademlia, Rendezvous | AutoNAT, DCUtR, Kademlia, Rendezvous |
 | **Persistence** | `FileStorage` (`streuen_state.json`, optional Argon2id+AES-256-GCM) | `MemoryStorage` (ephemeral session; GPUI theme in `localStorage`) |
-| **Audio / Video I/O** | `cpal` + macOS AVFoundation FFI (`native/macos_av.m`) / Linux `ffmpeg` | `media/web.rs` (`WebAudio` playback + `navigator.mediaDevices`) |
-| **Pop-out call UI** | Separate OS GPUI window (`GpuiEmbeddedBackend` / `GpuiStandaloneHost`) | Floating overlay (`GpuiOverlayBackend` / `YewCallWindowBackend`) |
+| **Audio / Video / Screen I/O** | `cpal` + AVFoundation (`macos_av.m`) / `ffmpeg`; Screen: `ScreenCaptureKit` (`macos_screen.m`), WGC + WASAPI (`windows_screen.rs`), X11 `x11rb` / Wayland `ashpd` + PipeWire (`linux_*.rs`) | `media/web.rs` (`WebAudio` playback + `navigator.mediaDevices`) |
+| **Pop-out call & screen UI** | Separate OS GPUI windows (`GpuiEmbeddedBackend` / `GpuiScreenShareEmbeddedBackend` / `GpuiStandaloneHost`) | Floating overlay (`GpuiOverlayBackend` / `YewCallWindowBackend`) |
 | **Logging** | Rotating file writer (`runtime.rs`) | `tracing-wasm` (browser console) |

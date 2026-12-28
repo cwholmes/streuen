@@ -34,8 +34,9 @@ pub use identity::{
 };
 pub use mailbox::{MailboxEnvelope, MailboxStore};
 pub use media::{
-    ChannelInfo, ChannelKind, MediaSettings, SUPPORTED_SAMPLE_RATES, SUPPORTED_VIDEO_BITRATES_KBPS,
-    SUPPORTED_VIDEO_FPS, VideoResolution,
+    ChannelInfo, ChannelKind, MediaSettings, SUPPORTED_SAMPLE_RATES,
+    SUPPORTED_SCREEN_BITRATES_KBPS, SUPPORTED_VIDEO_BITRATES_KBPS, SUPPORTED_VIDEO_FPS,
+    ScreenShareResolution, VideoResolution,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use store::FileStorage;

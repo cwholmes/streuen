@@ -239,6 +239,49 @@ pub fn encode_video_frame_for_wire(
     }
 }
 
+/// Map a configured screen-share bitrate target (`500..=4000` kbps) to a higher JPEG quality
+/// (`78..=90`) so UI text and code remain sharp.
+pub fn screen_jpeg_quality_for_bitrate(bitrate_kbps: u32) -> u8 {
+    match bitrate_kbps {
+        0..=600 => 78,
+        601..=1200 => 84,
+        1201..=2500 => 87,
+        _ => 90,
+    }
+}
+
+/// Compress an RGB24 screen-share `VideoFrame` into JPEG bytes tuned for UI text legibility.
+pub fn encode_screen_frame_jpeg(frame: &VideoFrame, bitrate_kbps: u32) -> Option<Vec<u8>> {
+    if !frame.is_valid() {
+        return None;
+    }
+    let quality = screen_jpeg_quality_for_bitrate(bitrate_kbps);
+    let mut out = Vec::with_capacity((frame.width as usize * frame.height as usize) / 4);
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
+    encoder
+        .encode(
+            &frame.rgb,
+            frame.width as u32,
+            frame.height as u32,
+            image::ExtendedColorType::Rgb8,
+        )
+        .ok()?;
+    Some(out)
+}
+
+/// Encode a screen-share `frame` as JPEG at `bitrate_kbps`, falling back to raw RGB24 if JPEG fails.
+pub fn encode_screen_frame_for_wire(
+    frame: VideoFrame,
+    bitrate_kbps: u32,
+) -> (EncryptedMediaKind, Vec<u8>) {
+    let width = frame.width;
+    let height = frame.height;
+    match encode_screen_frame_jpeg(&frame, bitrate_kbps) {
+        Some(jpeg) => (EncryptedMediaKind::ScreenVideoJpeg { width, height }, jpeg),
+        None => (EncryptedMediaKind::ScreenVideoRgb { width, height }, frame.rgb),
+    }
+}
+
 /// Decode JPEG bytes back into an RGB24 `VideoFrame`.
 pub fn decode_video_frame_jpeg(bytes: &[u8]) -> Option<VideoFrame> {
     let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg).ok()?;

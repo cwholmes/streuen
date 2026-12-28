@@ -11,8 +11,8 @@ Shared pop-out voice & video call window controller, telemetry/badge formatters,
 
 ## Module Structure
 
-- **`src/lib.rs`** — Backend-agnostic `CallWindowController`, `CallDataSource` (implemented for `streuen_chat::CallReadHandle`), `CallCommandSink`, `CallWindowTheme`, `CallWindowConfig`, `MockCallWindowBackend`, and shared `format_call_telemetry` / `format_participant_badges`.
-- **`src/gpui/`** — `mod.rs` (native `GpuiEmbeddedBackend` & `GpuiStandaloneHost`, `wasm32` `GpuiOverlayBackend`), `view.rs`, `stage.rs`, `chrome.rs`, and `video.rs` (`video_frame_to_render_image`, `GpuiVideoTextureCache`).
+- **`src/lib.rs`** — Backend-agnostic `CallWindowController`, `ScreenShareWindowController`, `CallDataSource` (implemented for `streuen_chat::CallReadHandle`), `CallCommandSink`, `CallWindowTheme`, `CallWindowConfig`, `ScreenShareWindowConfig`, `MockCallWindowBackend`, and shared `format_call_telemetry` / `format_participant_badges`.
+- **`src/gpui/`** — `mod.rs` (native `GpuiEmbeddedBackend` & `GpuiStandaloneHost`, `wasm32` `GpuiOverlayBackend`), `view.rs`, `stage.rs`, `chrome.rs`, `screen_window.rs` (`GpuiScreenShareEmbeddedBackend` + `GpuiScreenShareWindowView` dedicated OS window with fullscreen toggle), and `video.rs` (`video_frame_to_render_image`, `GpuiVideoTextureCache`).
 - **`src/yew/mod.rs`** — `YewCallWindowBackend`, `<YewCallWindow>`, and `blit_rgb_to_canvas` (RGB24 → HTML 2D canvas).
 
 ## Commands

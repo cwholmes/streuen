@@ -29,6 +29,7 @@
 | Persistent Storage (`FileStorage`) | Yes (`streuen_state.json`) | In-memory (`MemoryStorage`) | Yes (`streuen_state.json`) | In-memory (`MemoryStorage`) |
 | Light / Dark + Accent + Surface Themes | Yes (`gui_theme.json`) | Yes (`localStorage`) | Terminal palette | Dark CSS |
 | Live Audio / Video Calls | Native `cpal` + AVFoundation/`ffmpeg` | WebAudio + test pattern | Native `cpal` + AVFoundation/`ffmpeg` | WebAudio + test pattern |
+| Screen Share (Monitor / App + Per-App Audio) | Inline + Dedicated Window + Fullscreen | — | TUI picker + Auto Pop-Out into Call Window | — |
 | Pop-Out Call Window (`call-ui`) | Native OS GPUI window | Floating GPUI overlay | Lazy native OS GPUI window | Floating Yew modal |
 | Mic Loopback / Speaker Chime / Camera Test | Yes (GPU preview) | Device enumeration | Yes (half-block preview) | Device enumeration |
 
@@ -39,12 +40,13 @@
 ### Desktop & WASM GPUI (`chat-gui`)
 - **Tabs:** `Cmd/Ctrl + 1..5` (Home, Messages, Channels, Settings, Help)
 - **Theme toggle:** `Cmd/Ctrl + Shift + T`
-- **Global call controls:** `Ctrl + U` (Mute), `Ctrl + F` (Deafen), `Ctrl + Shift + V` (Camera), `Ctrl + O` / `Cmd + Shift + O` (Pop Out), `Ctrl + Shift + O` (Dock), `Ctrl + X` (Drop)
-- **Modals / Quit:** `Esc` (Close modal), `Cmd/Ctrl + Q` (Quit)
+- **Global call controls:** `Ctrl + U` (Mute), `Ctrl + F` (Deafen), `Ctrl + Shift + V` (Camera), `Cmd/Ctrl + Shift + S` (Share Screen / Stop Share), `Ctrl + O` / `Cmd + Shift + O` (Pop Out Call), `Ctrl + Shift + O` (Dock), `Ctrl + X` (Drop)
+- **Screen share window:** `F` / `Ctrl + Shift + F` / `Cmd + Ctrl + F` (Fullscreen), `Esc` (Exit Fullscreen / Dock), `Cmd/Ctrl + W` (Dock to App)
+- **Modals / Fullscreen / Quit:** `Esc` (Exit inline fullscreen or close modal), `Cmd/Ctrl + Q` (Quit)
 
 ### Terminal TUI (`chat-cli`)
 - **Tabs:** `1..5` (Normal mode), `Alt + 1..5` / `F1..F5` / `Shift + ←/→` (Global)
-- **Global call controls:** `Ctrl + U/F/V/O/X` (works anywhere, even while typing), or `u/f/v/o/x` + `Shift + O` (Dock) in Normal mode
+- **Global call controls:** `Ctrl + U/F/V/E/O/X` (Mute, Deafen, Cam, Share Screen, Pop Out, Drop — works anywhere, even while typing), or `u/f/v/s/w/W/o/x` + `Shift + O` (Dock) in Normal mode (`s` = Share/Stop Screen, `w` = Watch Screen in Call Window, `W` = Stop Watching)
 - **DMs (`[2]`):** `j/k` select, `Enter/Tab` type, `a` add contact, `i` invite to channel, `d` remove, `c` copy ticket
 - **Channels (`[3]`):** `j/k` select, `Enter/Tab` type, `n` new channel, `i` invite DM contact, `c` join call, `m` members, `d` leave
 - **Settings (`[4]`):** `Tab` switch Identity / Audio & Video Devices, `←/→/Enter` adjust, `t` mic test, `s` speaker chime, `p` camera preview, `r` refresh devices

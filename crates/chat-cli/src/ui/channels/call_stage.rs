@@ -201,6 +201,37 @@ fn render_call_info_and_roster(
     }
     ctrl_spans.push(Span::raw(" "));
     ctrl_spans.push(Span::styled(
+        if call.local_screen_sharing {
+            " [s] Stop Share 🖥 "
+        } else {
+            " [s] Share Screen 🖥 "
+        },
+        if call.local_screen_sharing {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::LightCyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::White).bg(Color::DarkGray)
+        },
+    ));
+    let remote_sharer_count = call
+        .participants
+        .iter()
+        .filter(|p| &p.user_id != local_user_id && p.screen_sharing)
+        .count();
+    if remote_sharer_count > 0 {
+        ctrl_spans.push(Span::raw(" "));
+        ctrl_spans.push(Span::styled(
+            format!(" [w] Watch Screen ({remote_sharer_count}) 🖥 "),
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    ctrl_spans.push(Span::raw(" "));
+    ctrl_spans.push(Span::styled(
         if call_window_open {
             " [o] Focus Window ↗ "
         } else {
@@ -251,6 +282,34 @@ fn render_call_info_and_roster(
             Span::styled(video_hint, Style::default().fg(Color::Magenta)),
         ]));
     }
+    if call.local_screen_sharing {
+        let lbl = call
+            .local_screen_share_label
+            .as_deref()
+            .unwrap_or("Screen");
+        let audio_tag = if call.local_screen_share_audio {
+            " + App Audio 🔊"
+        } else {
+            ""
+        };
+        lines.push(Line::from(vec![
+            Span::styled("  Screen:  ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                format!("Sharing {lbl}{audio_tag} ({})", call.screen_share_status),
+                Style::default()
+                    .fg(Color::LightCyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    }
+    let screen_suffix = if call.tx_screen_frames > 0 || call.rx_screen_frames > 0 {
+        format!(
+            " · Screen {}/{}",
+            call.tx_screen_frames, call.rx_screen_frames
+        )
+    } else {
+        String::new()
+    };
     let relay_suffix = if call.relayed_tx_packets > 0 || call.relayed_rx_packets > 0 {
         format!(
             " · Relay {}/{}",
@@ -263,7 +322,7 @@ fn render_call_info_and_roster(
         Span::styled("  Stream:  ", Style::default().fg(Color::DarkGray)),
         Span::styled(
             format!(
-                "TX/RX Audio {}/{} · Video {}/{}{relay_suffix}",
+                "TX/RX Audio {}/{} · Video {}/{}{screen_suffix}{relay_suffix}",
                 call.tx_audio_packets,
                 call.rx_audio_packets,
                 call.tx_video_frames,
@@ -289,7 +348,7 @@ fn render_call_info_and_roster(
         } else {
             format!(" {raw_badges}")
         };
-        lines.push(Line::from(vec![
+        let mut row_spans = vec![
             Span::styled("  ● ", dot_style),
             Span::styled(
                 format!("{name:<12} "),
@@ -303,7 +362,29 @@ fn render_call_info_and_roster(
             ),
             Span::styled(format!("[{meter}]"), dot_style),
             Span::styled(badges, Style::default().fg(Color::Yellow)),
-        ]));
+        ];
+        if p.screen_sharing {
+            let lbl = p.screen_share_label.as_deref().unwrap_or("Screen");
+            let watching = call.watched_screen_shares.contains(&p.user_id);
+            let tag = if &p.user_id == local_user_id {
+                format!("  Sharing: {lbl}")
+            } else if watching {
+                format!("  Sharing: {lbl} [Watching — W to stop]")
+            } else {
+                format!("  Sharing: {lbl} [w: Watch]")
+            };
+            row_spans.push(Span::styled(
+                tag,
+                Style::default()
+                    .fg(if watching {
+                        Color::LightGreen
+                    } else {
+                        Color::LightCyan
+                    })
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        lines.push(Line::from(row_spans));
     }
 
     Paragraph::new(lines).render(area, buf);

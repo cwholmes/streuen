@@ -17,7 +17,7 @@ use super::chrome::hsla;
 use super::video::GpuiVideoTextureCache;
 use super::{
     CALL_WINDOW_KEY_CONTEXT, CallWindowDock, CallWindowDrop, CallWindowToggleDeafen,
-    CallWindowToggleMute, CallWindowToggleVideo, WindowControlMsg,
+    CallWindowToggleFullscreen, CallWindowToggleMute, CallWindowToggleVideo, WindowControlMsg,
 };
 
 pub(crate) struct GpuiCallWindowInit {
@@ -188,7 +188,11 @@ impl GpuiCallWindowView {
                 changed = true;
             }
         }
-        for uid in light.remote_video_gens.keys() {
+        for uid in light
+            .remote_video_gens
+            .keys()
+            .chain(light.remote_screen_gens.keys())
+        {
             if !self.display_names.contains_key(uid) {
                 let name = self.data_source.resolve_display_name(uid);
                 self.display_names.insert(uid.clone(), name);
@@ -204,6 +208,14 @@ impl GpuiCallWindowView {
             &light.remote_video_gens,
             || ds.local_video_frame(),
             |uid| ds.remote_video_frame(uid),
+        ) {
+            changed = true;
+        }
+        if self.video_textures.sync_screens(
+            light.local_screen_gen,
+            &light.remote_screen_gens,
+            || ds.local_screen_frame(),
+            |uid| ds.remote_screen_frame(uid),
         ) {
             changed = true;
         }
@@ -287,8 +299,11 @@ impl Render for GpuiCallWindowView {
                 .child("Call ended");
         };
 
-        let header = self.render_header(&call, theme, cx);
-        let center_stage = if call.channel_kind.supports_video() {
+        let header = self.render_header(&call, window.is_fullscreen(), theme, cx);
+        let has_screen_activity = call.local_screen_sharing
+            || !call.watched_screen_shares.is_empty()
+            || call.participants.iter().any(|p| p.screen_sharing);
+        let center_stage = if call.channel_kind.supports_video() || has_screen_activity {
             self.render_video_stage(&call, theme, cx)
         } else {
             self.render_voice_stage(&call, theme)
@@ -314,11 +329,18 @@ impl Render for GpuiCallWindowView {
                     this.commands.send(CallCommand::ToggleVideo);
                 }
             }))
+            .on_action(cx.listener(|_, _: &CallWindowToggleFullscreen, window, _| {
+                window.toggle_fullscreen();
+            }))
             .on_action(cx.listener(|this, _: &CallWindowDrop, window, _| {
                 this.drop_call(window);
             }))
             .on_action(cx.listener(|this, _: &CallWindowDock, window, _| {
-                this.dock_window(window);
+                if window.is_fullscreen() {
+                    window.toggle_fullscreen();
+                } else {
+                    this.dock_window(window);
+                }
             }))
             .size_full()
             .bg(window_bg)

@@ -5,10 +5,11 @@ mod router;
 mod wire;
 
 pub use registry::{
-    ActiveCallSnapshot, CallParticipant, CallReadHandle, CallRegistry, LocalCallSession, VideoFrame,
+    ActiveCallLight, ActiveCallSnapshot, CallParticipant, CallReadHandle, CallRegistry,
+    LocalCallSession, VideoFrame,
 };
 pub use router::{MediaRelayRouter, PacketOrderDecision};
 pub use wire::{
     CallParticipantWire, CallSignalAction, DEFAULT_MEDIA_MAX_HOPS, EncryptedMediaKind,
-    MAX_MEDIA_WIRE_FRAME_BYTES, MediaFrameWire, MediaLane, media_packet_aad,
+    MAX_MEDIA_WIRE_FRAME_BYTES, MediaFrameWire, MediaLane, MediaTrack, media_packet_aad,
 };

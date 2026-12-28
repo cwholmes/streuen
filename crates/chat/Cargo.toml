@@ -34,6 +34,32 @@ tokio = { workspace = true, features = ["full"] }
 tracing-error = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"], optional = true }
 
+[target.'cfg(all(not(target_arch = "wasm32"), target_os = "windows"))'.dependencies]
+windows = { version = "0.61.3", features = [
+    "Graphics_Capture",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_Threading",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(all(not(target_arch = "wasm32"), target_os = "linux"))'.dependencies]
+ashpd = { version = "0.14.3", default-features = false, features = ["tokio"] }
+libc = "0.2"
+x11rb = { version = "0.13.2", features = ["randr", "shm"] }
+
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies.libp2p]
 workspace = true
 optional = true

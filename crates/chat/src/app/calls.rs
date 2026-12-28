@@ -1,24 +1,29 @@
 //! Voice/video call lifecycle, device testing, and background outbound video encoding for [`ChatApp`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::Ordering;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::AtomicU32;
 
-use streuen_storage::{ConversationId, MediaSettings, UserId, now_ms};
+use streuen_storage::{ConversationId, MediaSettings, PeerId, UserId, now_ms};
 
 use super::{ChatApp, ToApp, ToChat, error::ChatAppError};
 use crate::call::{
-    ActiveCallSnapshot, CallParticipant, CallReadHandle, CallSignalAction, LocalCallSession,
-    VideoFrame,
+    ActiveCallLight, ActiveCallSnapshot, CallParticipant, CallReadHandle, CallRegistry,
+    CallSignalAction, LocalCallSession, MediaRelayRouter, VideoFrame,
 };
-use crate::media::{DeviceInventory, encode_video_frame_for_wire, enumerate_media_devices};
+use crate::media::{
+    AppAudioSource, AudioTrack, DeviceInventory, ScreenPermissionStatus, ScreenShareConfig,
+    ScreenShareSource, encode_screen_frame_for_wire, encode_video_frame_for_wire,
+    enumerate_app_audio_sources, enumerate_media_devices, enumerate_screen_share_sources,
+    request_screen_permission, screen_permission_status,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::media::{
-    NativeCallMediaHandle, NativeCameraTestHandle, NativeMicTestHandle, OutboundMediaEvent,
-    play_speaker_test_tone,
+    NativeCallMediaHandle, NativeCameraTestHandle, NativeMicTestHandle, NativeScreenShareHandle,
+    OutboundMediaEvent, play_speaker_test_tone,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::media_plane::MediaPlaneHandle;
@@ -30,6 +35,10 @@ struct LocalCallStateSnapshot {
     video_enabled: bool,
     speaking: bool,
     audio_level: u8,
+    screen_sharing: bool,
+    screen_share_audio: bool,
+    screen_share_label: Option<String>,
+    watching_screen_shares: Vec<PeerId>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -124,6 +133,99 @@ impl OutboundVideoEncoderHandle {
     }
 }
 
+/// Dedicated latest-frame-wins background JPEG encoder thread (`streuen-screen-encoder`)
+/// for high-resolution screen-share frames, with pixel-hash change detection + 2 s keepalive
+/// so static screens consume near-zero CPU and P2P bandwidth.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct OutboundScreenEncoder {
+    slot: SharedEncoderSlot,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl OutboundScreenEncoder {
+    fn start(
+        conversation_id: ConversationId,
+        media_plane: MediaPlaneHandle,
+        bitrate_kbps: Arc<AtomicU32>,
+    ) -> Self {
+        let slot = Arc::new((
+            Mutex::new(EncoderSlotState {
+                pending: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_slot = slot.clone();
+        let _ = std::thread::Builder::new()
+            .name("streuen-screen-encoder".into())
+            .spawn(move || {
+                let (lock, cvar) = &*worker_slot;
+                let mut last_hash: Option<(u16, u16, u64)> = None;
+                let mut last_sent = std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(5))
+                    .unwrap_or_else(std::time::Instant::now);
+
+                loop {
+                    let frame = {
+                        let mut guard = lock.lock().unwrap();
+                        while guard.pending.is_none() && !guard.shutdown {
+                            guard = cvar.wait(guard).unwrap();
+                        }
+                        if guard.shutdown {
+                            break;
+                        }
+                        guard.pending.take()
+                    };
+                    let Some(frame) = frame else {
+                        continue;
+                    };
+
+                    // Fast FNV-1a sampled hash across the frame to skip redundant identical screens.
+                    let hash = fast_frame_fingerprint(&frame);
+                    let key = (frame.width, frame.height, hash);
+                    if last_hash == Some(key)
+                        && last_sent.elapsed() < std::time::Duration::from_secs(2)
+                    {
+                        continue;
+                    }
+                    last_hash = Some(key);
+                    last_sent = std::time::Instant::now();
+
+                    let bitrate = bitrate_kbps.load(Ordering::Relaxed);
+                    let (media_kind, payload) = encode_screen_frame_for_wire(frame, bitrate);
+                    media_plane.send_screen_video(conversation_id.clone(), media_kind, payload);
+                }
+            });
+        Self { slot }
+    }
+
+    fn handle(&self) -> OutboundVideoEncoderHandle {
+        OutboundVideoEncoderHandle {
+            slot: self.slot.clone(),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for OutboundScreenEncoder {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.slot;
+        lock.lock().unwrap().shutdown = true;
+        cvar.notify_all();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn fast_frame_fingerprint(frame: &VideoFrame) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let step = (frame.rgb.len() / 4096).max(1);
+    for &b in frame.rgb.iter().step_by(step) {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
 impl ChatApp {
     /// Return the current persisted audio/video device & DSP settings.
     pub fn media_settings(&self) -> MediaSettings {
@@ -144,6 +246,8 @@ impl ChatApp {
 
         self.video_bitrate_kbps
             .store(saved.video_bitrate_kbps, Ordering::Relaxed);
+        self.screen_bitrate_kbps
+            .store(saved.screen_share_bitrate_kbps, Ordering::Relaxed);
 
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -161,6 +265,9 @@ impl ChatApp {
                 && !device_changed
             {
                 handle.update_settings(saved.clone());
+            }
+            if let Some(ref screen) = self.screen_share_handle {
+                screen.update_settings(saved.clone());
             }
         }
 
@@ -310,6 +417,12 @@ impl ChatApp {
                 video_enabled,
                 speaking: false,
                 audio_level: 0,
+                screen_sharing: false,
+                screen_share_audio: false,
+                screen_share_label: None,
+                screen_share_status: "Not sharing".to_string(),
+                watched_screen_shares: BTreeSet::new(),
+                muted_screen_audio: BTreeSet::new(),
                 audio_engine_status: "Initializing audio...".to_string(),
                 video_engine_status: if channel_kind.supports_video() {
                     "Initializing camera...".to_string()
@@ -318,16 +431,24 @@ impl ChatApp {
                 },
                 local_video_frame: None,
                 remote_video_frames: BTreeMap::new(),
+                local_screen_frame: None,
+                remote_screen_frames: BTreeMap::new(),
                 tx_audio_packets: 0,
                 rx_audio_packets: 0,
                 tx_video_frames: 0,
                 rx_video_frames: 0,
+                tx_screen_frames: 0,
+                rx_screen_frames: 0,
                 relayed_tx_packets: 0,
                 relayed_rx_packets: 0,
                 audio_seq: 0,
+                screen_audio_seq: 0,
                 video_seq: 0,
+                screen_video_seq: 0,
                 local_video_gen: 0,
                 remote_video_gens: BTreeMap::new(),
+                local_screen_gen: 0,
+                remote_screen_gens: BTreeMap::new(),
             });
             calls.upsert_participant(
                 &conversation_id,
@@ -343,6 +464,10 @@ impl ChatApp {
                     joined_at_ms: ts,
                     last_seen_ms: ts,
                     direct_peers: Vec::new(),
+                    screen_sharing: false,
+                    screen_share_audio: false,
+                    screen_share_label: None,
+                    watching_screen_shares: Vec::new(),
                 },
             );
         }
@@ -356,6 +481,10 @@ impl ChatApp {
                 deafened,
                 video_enabled,
                 direct_peers: Vec::new(),
+                screen_sharing: false,
+                screen_share_audio: false,
+                screen_share_label: None,
+                watching_screen_shares: Vec::new(),
             },
         });
         let _ = self.app_tx.unbounded_send(ToApp::CallParticipantsUpdated {
@@ -370,6 +499,8 @@ impl ChatApp {
     pub fn drop_call(&mut self) -> Result<(), ChatAppError> {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            self.screen_encoder = None;
+            self.screen_share_handle = None;
             self.video_encoder = None;
             // Dropping `media_handle` runs `stop()`, which stops OS streams and clears `audio_mixer`.
             let had_handle = self.media_handle.take().is_some();
@@ -405,6 +536,23 @@ impl ChatApp {
         Ok(())
     }
 
+    fn capture_local_call_state(calls: &CallRegistry) -> Option<LocalCallStateSnapshot> {
+        let session = calls.active_session.as_ref()?;
+        let watching = calls.watched_screen_peer_ids(&session.conversation_id);
+        Some(LocalCallStateSnapshot {
+            conversation_id: session.conversation_id.clone(),
+            muted: session.muted,
+            deafened: session.deafened,
+            video_enabled: session.video_enabled,
+            speaking: session.speaking,
+            audio_level: session.audio_level,
+            screen_sharing: session.screen_sharing,
+            screen_share_audio: session.screen_share_audio,
+            screen_share_label: session.screen_share_label.clone(),
+            watching_screen_shares: watching,
+        })
+    }
+
     fn emit_local_call_state_update(&mut self, state: LocalCallStateSnapshot) {
         self.chat_dispatch(ToChat::SendCallSignal {
             conversation_id: state.conversation_id.clone(),
@@ -415,6 +563,10 @@ impl ChatApp {
                 speaking: state.speaking,
                 audio_level: state.audio_level,
                 direct_peers: Vec::new(),
+                screen_sharing: state.screen_sharing,
+                screen_share_audio: state.screen_share_audio,
+                screen_share_label: state.screen_share_label,
+                watching_screen_shares: state.watching_screen_shares,
             },
         });
         let _ = self.app_tx.unbounded_send(ToApp::CallParticipantsUpdated {
@@ -435,26 +587,20 @@ impl ChatApp {
                 session.speaking = false;
                 session.audio_level = 0;
             }
-            let snap = LocalCallStateSnapshot {
-                conversation_id: session.conversation_id.clone(),
-                muted: session.muted,
-                deafened: session.deafened,
-                video_enabled: session.video_enabled,
-                speaking: false,
-                audio_level: 0,
-            };
+            let cid = session.conversation_id.clone();
+            let muted = session.muted;
             if let Some(p) = calls
                 .rosters
-                .get_mut(&snap.conversation_id)
+                .get_mut(&cid)
                 .and_then(|m| m.get_mut(&local_peer))
             {
-                p.muted = snap.muted;
-                if snap.muted {
+                p.muted = muted;
+                if muted {
                     p.speaking = false;
                     p.audio_level = 0;
                 }
             }
-            snap
+            Self::capture_local_call_state(&calls).unwrap()
         };
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -476,22 +622,16 @@ impl ChatApp {
                 return Err(ChatAppError::CallError("not in an active call".into()));
             };
             session.deafened = !session.deafened;
-            let snap = LocalCallStateSnapshot {
-                conversation_id: session.conversation_id.clone(),
-                muted: session.muted,
-                deafened: session.deafened,
-                video_enabled: session.video_enabled,
-                speaking: session.speaking,
-                audio_level: session.audio_level,
-            };
+            let cid = session.conversation_id.clone();
+            let deafened = session.deafened;
             if let Some(p) = calls
                 .rosters
-                .get_mut(&snap.conversation_id)
+                .get_mut(&cid)
                 .and_then(|m| m.get_mut(&local_peer))
             {
-                p.deafened = snap.deafened;
+                p.deafened = deafened;
             }
-            snap
+            Self::capture_local_call_state(&calls).unwrap()
         };
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -522,22 +662,16 @@ impl ChatApp {
                 session.local_video_frame = None;
                 session.local_video_gen = session.local_video_gen.wrapping_add(1);
             }
-            let snap = LocalCallStateSnapshot {
-                conversation_id: session.conversation_id.clone(),
-                muted: session.muted,
-                deafened: session.deafened,
-                video_enabled: session.video_enabled,
-                speaking: session.speaking,
-                audio_level: session.audio_level,
-            };
+            let cid = session.conversation_id.clone();
+            let video_enabled = session.video_enabled;
             if let Some(p) = calls
                 .rosters
-                .get_mut(&snap.conversation_id)
+                .get_mut(&cid)
                 .and_then(|m| m.get_mut(&local_peer))
             {
-                p.video_enabled = snap.video_enabled;
+                p.video_enabled = video_enabled;
             }
-            snap
+            Self::capture_local_call_state(&calls).unwrap()
         };
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -550,25 +684,430 @@ impl ChatApp {
         Ok(video_enabled)
     }
 
+    /// Check OS screen-capture permission status (macOS Screen Recording).
+    pub fn screen_permission_status(&self) -> ScreenPermissionStatus {
+        screen_permission_status()
+    }
+
+    /// Trigger OS screen-capture permission prompt if applicable.
+    pub fn request_screen_permission(&self) -> ScreenPermissionStatus {
+        request_screen_permission()
+    }
+
+    /// Enumerate available monitors and applications for screen sharing on this OS.
+    pub fn enumerate_screen_share_sources(&self) -> Result<Vec<ScreenShareSource>, ChatAppError> {
+        enumerate_screen_share_sources().map_err(|e| ChatAppError::CallError(e.to_string()))
+    }
+
+    /// Enumerate active per-application audio streams (used on Linux Wayland).
+    pub fn enumerate_app_audio_sources(&self) -> Vec<AppAudioSource> {
+        enumerate_app_audio_sources()
+    }
+
+    /// Begin sharing a monitor or single application (optionally with per-application audio)
+    /// in the currently active Voice or Video call.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn start_screen_share(&mut self, config: ScreenShareConfig) -> Result<(), ChatAppError> {
+        let conversation_id = {
+            let calls = self.calls.lock().unwrap();
+            calls
+                .active_conversation_id()
+                .ok_or_else(|| ChatAppError::CallError("join a call first to share your screen".into()))?
+        };
+
+        // Tear down any previous screen share first.
+        self.screen_encoder = None;
+        self.screen_share_handle = None;
+
+        let settings = self.media_settings();
+        self.screen_bitrate_kbps
+            .store(settings.screen_share_bitrate_kbps, Ordering::Relaxed);
+
+        let encoder = OutboundScreenEncoder::start(
+            conversation_id.clone(),
+            self.media_plane.clone(),
+            self.screen_bitrate_kbps.clone(),
+        );
+        let encoder_handle = encoder.handle();
+
+        let calls_cb = self.calls.clone();
+        let connected_cb = self.connected_peers.clone();
+        let engine_cb = self.engine_sender.clone();
+        let media_plane_cb = self.media_plane.clone();
+        let app_tx_cb = self.app_tx.clone();
+        let cid = conversation_id.clone();
+        let local_peer = self.device_peer_id();
+
+        let handle = NativeScreenShareHandle::start(config, settings, move |event| match event {
+            OutboundMediaEvent::ScreenVideoFrame(frame) => {
+                let frame_for_network = {
+                    let connected = connected_cb.lock().unwrap();
+                    let mut calls = calls_cb.lock().unwrap();
+                    let is_sharing = calls
+                        .active_session
+                        .as_ref()
+                        .is_some_and(|s| s.conversation_id == cid && s.screen_sharing);
+                    if !is_sharing {
+                        return;
+                    }
+                    let roster = calls.participants_for(&cid);
+                    let has_watcher = !MediaRelayRouter::select_screen_origin_targets(
+                        local_peer,
+                        &connected,
+                        &roster,
+                    )
+                    .is_empty();
+                    let net_copy = has_watcher.then(|| frame.clone());
+                    if let Some(s) = calls.active_session.as_mut()
+                        && s.conversation_id == cid
+                    {
+                        s.local_screen_frame = Some(frame);
+                        s.local_screen_gen = s.local_screen_gen.wrapping_add(1);
+                    }
+                    net_copy
+                };
+                let _ = app_tx_cb.unbounded_send(ToApp::CallMediaUpdated {
+                    conversation_id: cid.clone(),
+                });
+                if let Some(net_frame) = frame_for_network {
+                    encoder_handle.submit(net_frame);
+                }
+            }
+            OutboundMediaEvent::ScreenAudioFrame {
+                mulaw_bytes,
+                sample_rate_hz,
+            } => {
+                let should_send = {
+                    let connected = connected_cb.lock().unwrap();
+                    let calls = calls_cb.lock().unwrap();
+                    let active_sharing = calls.active_session.as_ref().is_some_and(|s| {
+                        s.conversation_id == cid && s.screen_sharing && s.screen_share_audio
+                    });
+                    active_sharing
+                        && !MediaRelayRouter::select_screen_origin_targets(
+                            local_peer,
+                            &connected,
+                            &calls.participants_for(&cid),
+                        )
+                        .is_empty()
+                };
+                if should_send {
+                    media_plane_cb.send_screen_audio(cid.clone(), sample_rate_hz, mulaw_bytes);
+                }
+            }
+            OutboundMediaEvent::ScreenShareEnded { reason } => {
+                let signal_state = {
+                    let mut calls = calls_cb.lock().unwrap();
+                    if let Some(s) = calls.active_session.as_mut()
+                        && s.conversation_id == cid
+                    {
+                        s.screen_sharing = false;
+                        s.screen_share_audio = false;
+                        s.screen_share_label = None;
+                        s.screen_share_status = format!("Stopped ({reason})");
+                        s.local_screen_frame = None;
+                        s.local_screen_gen = s.local_screen_gen.wrapping_add(1);
+                    }
+                    if let Some(p) = calls
+                        .rosters
+                        .get_mut(&cid)
+                        .and_then(|m| m.get_mut(&local_peer))
+                    {
+                        p.screen_sharing = false;
+                        p.screen_share_audio = false;
+                        p.screen_share_label = None;
+                    }
+                    ChatApp::capture_local_call_state(&calls)
+                };
+                if let Some(st) = signal_state {
+                    engine_cb.send(ToChat::SendCallSignal {
+                        conversation_id: st.conversation_id.clone(),
+                        action: CallSignalAction::StateUpdate {
+                            muted: st.muted,
+                            deafened: st.deafened,
+                            video_enabled: st.video_enabled,
+                            speaking: st.speaking,
+                            audio_level: st.audio_level,
+                            direct_peers: Vec::new(),
+                            screen_sharing: false,
+                            screen_share_audio: false,
+                            screen_share_label: None,
+                            watching_screen_shares: st.watching_screen_shares,
+                        },
+                    });
+                }
+                let _ = app_tx_cb.unbounded_send(ToApp::ScreenShareEnded {
+                    conversation_id: cid.clone(),
+                    reason,
+                });
+                let _ = app_tx_cb.unbounded_send(ToApp::CallParticipantsUpdated {
+                    conversation_id: cid.clone(),
+                });
+            }
+            _ => {}
+        })
+        .map_err(|e| ChatAppError::CallError(e.to_string()))?;
+
+        let label = handle.label().to_string();
+        let sharing_audio = handle.sharing_audio();
+        let status = handle.status().to_string();
+
+        self.screen_encoder = Some(encoder);
+        self.screen_share_handle = Some(handle);
+
+        let updated = {
+            let mut calls = self.calls.lock().unwrap();
+            if let Some(s) = calls.active_session.as_mut()
+                && s.conversation_id == conversation_id
+            {
+                s.screen_sharing = true;
+                s.screen_share_audio = sharing_audio;
+                s.screen_share_label = Some(label.clone());
+                s.screen_share_status = status;
+            }
+            if let Some(p) = calls
+                .rosters
+                .get_mut(&conversation_id)
+                .and_then(|m| m.get_mut(&local_peer))
+            {
+                p.screen_sharing = true;
+                p.screen_share_audio = sharing_audio;
+                p.screen_share_label = Some(label);
+            }
+            Self::capture_local_call_state(&calls)
+        };
+
+        if let Some(st) = updated {
+            self.emit_local_call_state_update(st);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn start_screen_share(&mut self, _config: ScreenShareConfig) -> Result<(), ChatAppError> {
+        Err(ChatAppError::CallError(
+            "native screen capture is not available in WASM; use push_external_screen_frame".into(),
+        ))
+    }
+
+    /// Announce an externally driven screen share (useful for integration tests or browser capture).
+    pub fn start_external_screen_share(
+        &mut self,
+        label: String,
+        share_audio: bool,
+    ) -> Result<(), ChatAppError> {
+        let local_peer = self.device_peer_id();
+        let updated = {
+            let mut calls = self.calls.lock().unwrap();
+            let Some(s) = calls.active_session.as_mut() else {
+                return Err(ChatAppError::CallError("not in an active call".into()));
+            };
+            let cid = s.conversation_id.clone();
+            s.screen_sharing = true;
+            s.screen_share_audio = share_audio;
+            s.screen_share_label = Some(label.clone());
+            s.screen_share_status = format!("Sharing {label}");
+            if let Some(p) = calls
+                .rosters
+                .get_mut(&cid)
+                .and_then(|m| m.get_mut(&local_peer))
+            {
+                p.screen_sharing = true;
+                p.screen_share_audio = share_audio;
+                p.screen_share_label = Some(label);
+            }
+            Self::capture_local_call_state(&calls).unwrap()
+        };
+        self.emit_local_call_state_update(updated);
+        Ok(())
+    }
+
+    /// Stop the local screen share (and any accompanying per-application audio capture).
+    pub fn stop_screen_share(&mut self) -> Result<(), ChatAppError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.screen_encoder = None;
+            self.screen_share_handle = None;
+        }
+        let local_peer = self.device_peer_id();
+        let updated = {
+            let mut calls = self.calls.lock().unwrap();
+            let Some(s) = calls.active_session.as_mut() else {
+                return Err(ChatAppError::CallError("not in an active call".into()));
+            };
+            let cid = s.conversation_id.clone();
+            s.screen_sharing = false;
+            s.screen_share_audio = false;
+            s.screen_share_label = None;
+            s.screen_share_status = "Not sharing".to_string();
+            s.local_screen_frame = None;
+            s.local_screen_gen = s.local_screen_gen.wrapping_add(1);
+            if let Some(p) = calls
+                .rosters
+                .get_mut(&cid)
+                .and_then(|m| m.get_mut(&local_peer))
+            {
+                p.screen_sharing = false;
+                p.screen_share_audio = false;
+                p.screen_share_label = None;
+            }
+            Self::capture_local_call_state(&calls).unwrap()
+        };
+        self.emit_local_call_state_update(updated);
+        Ok(())
+    }
+
+    /// Opt in to watching a remote call participant's active screen share.
+    /// Sends a subscription update so the sharer transmits screen video (and app audio, if enabled).
+    pub fn watch_screen_share(&mut self, user_id: UserId) -> Result<(), ChatAppError> {
+        let local_peer = self.device_peer_id();
+        let updated = {
+            let mut calls = self.calls.lock().unwrap();
+            let Some(cid) = calls.active_conversation_id() else {
+                return Err(ChatAppError::CallError("not in an active call".into()));
+            };
+            let is_sharing = calls
+                .rosters
+                .get(&cid)
+                .is_some_and(|m| m.values().any(|p| p.user_id == user_id && p.screen_sharing));
+            if !is_sharing {
+                return Err(ChatAppError::CallError(
+                    "that participant is not currently sharing their screen".into(),
+                ));
+            }
+            if let Some(s) = calls.active_session.as_mut() {
+                s.watched_screen_shares.insert(user_id);
+            }
+            let watching = calls.watched_screen_peer_ids(&cid);
+            if let Some(p) = calls
+                .rosters
+                .get_mut(&cid)
+                .and_then(|m| m.get_mut(&local_peer))
+            {
+                p.watching_screen_shares = watching;
+            }
+            Self::capture_local_call_state(&calls).unwrap()
+        };
+        self.emit_local_call_state_update(updated);
+        Ok(())
+    }
+
+    /// Stop watching a remote call participant's screen share and flush any buffered screen audio.
+    pub fn stop_watching_screen_share(&mut self, user_id: &UserId) -> Result<(), ChatAppError> {
+        let local_peer = self.device_peer_id();
+        let (updated, target_peers) = {
+            let mut calls = self.calls.lock().unwrap();
+            let Some(cid) = calls.active_conversation_id() else {
+                return Err(ChatAppError::CallError("not in an active call".into()));
+            };
+            let target_peers: Vec<PeerId> = calls
+                .rosters
+                .get(&cid)
+                .map(|m| {
+                    m.values()
+                        .filter(|p| &p.user_id == user_id)
+                        .map(|p| p.device_peer_id)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(s) = calls.active_session.as_mut() {
+                s.watched_screen_shares.remove(user_id);
+                s.muted_screen_audio.remove(user_id);
+                s.remote_screen_frames.remove(user_id);
+                s.remote_screen_gens.remove(user_id);
+            }
+            let watching = calls.watched_screen_peer_ids(&cid);
+            if let Some(p) = calls
+                .rosters
+                .get_mut(&cid)
+                .and_then(|m| m.get_mut(&local_peer))
+            {
+                p.watching_screen_shares = watching;
+            }
+            (Self::capture_local_call_state(&calls).unwrap(), target_peers)
+        };
+        {
+            let mut mixer = self.audio_mixer.lock().unwrap();
+            for peer in target_peers {
+                mixer.remove_peer_track(&peer, AudioTrack::ScreenAudio);
+            }
+        }
+        self.emit_local_call_state_update(updated);
+        Ok(())
+    }
+
+    /// Toggle local mute on a specific watched screen share's application audio (without muting
+    /// the sharer's voice or deafening the call). Returns the new `muted` state.
+    pub fn toggle_screen_share_audio_mute(&mut self, user_id: &UserId) -> Result<bool, ChatAppError> {
+        let (muted, target_peers, cid) = {
+            let mut calls = self.calls.lock().unwrap();
+            let Some(cid) = calls.active_conversation_id() else {
+                return Err(ChatAppError::CallError("not in an active call".into()));
+            };
+            let target_peers: Vec<PeerId> = calls
+                .rosters
+                .get(&cid)
+                .map(|m| {
+                    m.values()
+                        .filter(|p| &p.user_id == user_id)
+                        .map(|p| p.device_peer_id)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let muted = if let Some(s) = calls.active_session.as_mut() {
+                if s.muted_screen_audio.contains(user_id) {
+                    s.muted_screen_audio.remove(user_id);
+                    false
+                } else {
+                    s.muted_screen_audio.insert(user_id.clone());
+                    true
+                }
+            } else {
+                false
+            };
+            (muted, target_peers, cid)
+        };
+        if muted {
+            let mut mixer = self.audio_mixer.lock().unwrap();
+            for peer in target_peers {
+                mixer.remove_peer_track(&peer, AudioTrack::ScreenAudio);
+            }
+        }
+        let _ = self
+            .app_tx
+            .unbounded_send(ToApp::CallMediaUpdated { conversation_id: cid });
+        Ok(muted)
+    }
+
     /// Snapshot of the currently active voice/video call (if joined).
     pub fn active_call(&self) -> Option<ActiveCallSnapshot> {
         self.calls.lock().unwrap().snapshot()
     }
 
-    /// Lightweight snapshot of active call metadata without cloning large RGB video buffers,
-    /// paired with `(local_video_gen, remote_video_gens)` for fast change detection.
-    pub fn active_call_light(&self) -> Option<(ActiveCallSnapshot, u64, BTreeMap<UserId, u64>)> {
+    /// Lightweight snapshot of active call metadata without cloning large RGB buffers,
+    /// paired with monotonic video & screen generation counters for fast change detection.
+    pub fn active_call_light(&self) -> Option<ActiveCallLight> {
         self.calls.lock().unwrap().snapshot_without_frames()
     }
 
-    /// Fetch the latest local video frame for the active call (only call when `local_video_gen` changes).
+    /// Fetch the latest local camera video frame for the active call.
     pub fn active_call_local_frame(&self) -> Option<VideoFrame> {
         self.calls.lock().unwrap().local_video_frame()
     }
 
-    /// Fetch the latest remote video frame for `user_id` (only call when `remote_video_gens[user_id]` changes).
+    /// Fetch the latest remote camera video frame for `user_id`.
     pub fn active_call_remote_frame(&self, user_id: &UserId) -> Option<VideoFrame> {
         self.calls.lock().unwrap().remote_video_frame(user_id)
+    }
+
+    /// Fetch the latest local screen-share preview frame for the active call.
+    pub fn active_call_local_screen_frame(&self) -> Option<VideoFrame> {
+        self.calls.lock().unwrap().local_screen_frame()
+    }
+
+    /// Fetch the latest remote screen-share frame for `user_id`.
+    pub fn active_call_remote_screen_frame(&self, user_id: &UserId) -> Option<VideoFrame> {
+        self.calls.lock().unwrap().remote_screen_frame(user_id)
     }
 
     /// Create a thread-safe, read-only handle for observing active call state and video frames
@@ -656,6 +1195,77 @@ impl ChatApp {
         }
     }
 
+    /// Submit a locally captured RGB24 screen-share `VideoFrame` from an external source
+    /// (integration tests or browser `getDisplayMedia`) for opt-in E2EE P2P broadcast.
+    pub fn push_external_screen_frame(&mut self, frame: VideoFrame) {
+        if !frame.is_valid() {
+            return;
+        }
+        let local_peer = self.device_peer_id();
+        let (active_cid, has_watcher) = {
+            let connected = self.connected_peers.lock().unwrap();
+            let mut calls = self.calls.lock().unwrap();
+            let Some(cid) = calls.active_conversation_id() else {
+                return;
+            };
+            let is_sharing = calls
+                .active_session
+                .as_ref()
+                .is_some_and(|s| s.screen_sharing);
+            if !is_sharing {
+                return;
+            }
+            let has_watcher = !MediaRelayRouter::select_screen_origin_targets(
+                local_peer,
+                &connected,
+                &calls.participants_for(&cid),
+            )
+            .is_empty();
+            if let Some(s) = calls.active_session.as_mut() {
+                s.local_screen_frame = Some(frame.clone());
+                s.local_screen_gen = s.local_screen_gen.wrapping_add(1);
+            }
+            (cid, has_watcher)
+        };
+        let _ = self.app_tx.unbounded_send(ToApp::CallMediaUpdated {
+            conversation_id: active_cid.clone(),
+        });
+        if has_watcher {
+            let bitrate = self.screen_bitrate_kbps.load(Ordering::Relaxed);
+            let (media_kind, payload) = encode_screen_frame_for_wire(frame, bitrate);
+            self.media_plane
+                .send_screen_video(active_cid, media_kind, payload);
+        }
+    }
+
+    /// Submit a locally captured application audio frame (G.711 μ-law) from an external source
+    /// accompanying an active screen share with audio enabled.
+    pub fn push_external_screen_audio_frame(&mut self, mulaw_bytes: Vec<u8>, sample_rate_hz: u32) {
+        let local_peer = self.device_peer_id();
+        let active_cid = {
+            let connected = self.connected_peers.lock().unwrap();
+            let calls = self.calls.lock().unwrap();
+            let Some(session) = calls.active_session.as_ref() else {
+                return;
+            };
+            if !session.screen_sharing || !session.screen_share_audio {
+                return;
+            }
+            let cid = session.conversation_id.clone();
+            let has_watcher = !MediaRelayRouter::select_screen_origin_targets(
+                local_peer,
+                &connected,
+                &calls.participants_for(&cid),
+            )
+            .is_empty();
+            has_watcher.then_some(cid)
+        };
+        if let Some(conversation_id) = active_cid {
+            self.media_plane
+                .send_screen_audio(conversation_id, sample_rate_hz, mulaw_bytes);
+        }
+    }
+
     fn restart_native_media_engine(&mut self, conversation_id: &ConversationId) {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -736,16 +1346,13 @@ impl ChatApp {
                     OutboundMediaEvent::VoiceState { speaking, level } => {
                         let signal_info = {
                             let mut calls = calls_cb.lock().unwrap();
-                            let mut out = None;
+                            let mut changed = false;
                             if let Some(s) = calls.active_session.as_mut()
                                 && s.conversation_id == cid
                             {
-                                let changed = s.speaking != speaking;
+                                changed = s.speaking != speaking;
                                 s.speaking = speaking;
                                 s.audio_level = level;
-                                if changed {
-                                    out = Some((s.muted, s.deafened, s.video_enabled));
-                                }
                             }
                             if let Some(p) = calls
                                 .rosters
@@ -756,18 +1363,26 @@ impl ChatApp {
                                 p.audio_level = level;
                                 p.last_seen_ms = now_ms();
                             }
-                            out
+                            if changed {
+                                ChatApp::capture_local_call_state(&calls)
+                            } else {
+                                None
+                            }
                         };
-                        if let Some((m, d, v)) = signal_info {
+                        if let Some(st) = signal_info {
                             engine_cb.send(ToChat::SendCallSignal {
-                                conversation_id: cid.clone(),
+                                conversation_id: st.conversation_id,
                                 action: CallSignalAction::StateUpdate {
-                                    muted: m,
-                                    deafened: d,
-                                    video_enabled: v,
-                                    speaking,
-                                    audio_level: level,
+                                    muted: st.muted,
+                                    deafened: st.deafened,
+                                    video_enabled: st.video_enabled,
+                                    speaking: st.speaking,
+                                    audio_level: st.audio_level,
                                     direct_peers: Vec::new(),
+                                    screen_sharing: st.screen_sharing,
+                                    screen_share_audio: st.screen_share_audio,
+                                    screen_share_label: st.screen_share_label,
+                                    watching_screen_shares: st.watching_screen_shares,
                                 },
                             });
                         }
@@ -776,6 +1391,13 @@ impl ChatApp {
                         let frame_for_network = {
                             let connected = connected_cb.lock().unwrap();
                             let mut calls = calls_cb.lock().unwrap();
+                            let video_on = calls
+                                .active_session
+                                .as_ref()
+                                .is_some_and(|s| s.conversation_id == cid && s.video_enabled);
+                            if !video_on {
+                                return;
+                            }
                             let has_peer = calls.rosters.get(&cid).is_some_and(|m| {
                                 m.keys()
                                     .any(|pid| *pid != local_peer && connected.contains(pid))
@@ -799,6 +1421,9 @@ impl ChatApp {
                             enc.submit(net_frame);
                         }
                     }
+                    OutboundMediaEvent::ScreenVideoFrame(_)
+                    | OutboundMediaEvent::ScreenAudioFrame { .. }
+                    | OutboundMediaEvent::ScreenShareEnded { .. } => {}
                 },
             );
 

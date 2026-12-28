@@ -111,6 +111,7 @@ impl NetworkBackend for Libp2pBackend {
             media_opener.clone(),
             media_sinks.audio_tx,
             media_sinks.video_tx,
+            media_sinks.screen_tx,
         )?;
         let commands = swarm.behaviour().commands.clone();
         let (event_tx, event_rx) = mpsc::unbounded();
@@ -509,6 +510,7 @@ fn build_swarm(
     media_opener: MediaStreamOpener,
     audio_lifecycle_tx: UnboundedSender<MediaStreamLifecycle>,
     video_lifecycle_tx: UnboundedSender<MediaStreamLifecycle>,
+    screen_lifecycle_tx: UnboundedSender<MediaStreamLifecycle>,
 ) -> Result<Swarm<ChatBehaviour>, NetworkError> {
     use libp2p::Transport;
     use libp2p::webrtc_websys;
@@ -536,6 +538,7 @@ fn build_swarm(
                 media_opener,
                 audio_lifecycle_tx,
                 video_lifecycle_tx,
+                screen_lifecycle_tx,
             )
         })
         .map_err(|e| NetworkError::InitializationFailed(e.to_string()))?
@@ -555,6 +558,7 @@ fn build_swarm(
     media_opener: MediaStreamOpener,
     audio_lifecycle_tx: UnboundedSender<MediaStreamLifecycle>,
     video_lifecycle_tx: UnboundedSender<MediaStreamLifecycle>,
+    screen_lifecycle_tx: UnboundedSender<MediaStreamLifecycle>,
 ) -> Result<Swarm<ChatBehaviour>, NetworkError> {
     let builder = SwarmBuilder::with_existing_identity(keypair)
         .with_tokio()
@@ -576,6 +580,7 @@ fn build_swarm(
                 media_opener,
                 audio_lifecycle_tx,
                 video_lifecycle_tx,
+                screen_lifecycle_tx,
             )
         })
         .map_err(|e| NetworkError::InitializationFailed(e.to_string()))?

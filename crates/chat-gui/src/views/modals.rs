@@ -1,4 +1,5 @@
 use gpui::{Context, FontWeight, MouseButton, div, prelude::*, px};
+use streuen_chat::ScreenShareTargetKind;
 use streuen_storage::ChannelKind;
 
 use crate::app::{ActiveModal, StreuenApp};
@@ -438,6 +439,417 @@ impl StreuenApp {
                                 primary_button("modal-rename-submit", "Save Name", palette)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.submit_change_display_name_modal(cx);
+                                    })),
+                            ),
+                    )
+            }
+
+            ActiveModal::StartScreenShare {
+                active_tab,
+                sources,
+                app_audio_sources,
+                selected_source_id,
+                share_audio,
+                selected_audio_app_pid,
+                permission_denied,
+                error,
+            } => {
+                let app_count = sources.iter().filter(|s| s.kind.is_application()).count();
+                let mon_count = sources.iter().filter(|s| s.kind.is_monitor()).count();
+                let filtered: Vec<_> = sources
+                    .iter()
+                    .filter(|s| {
+                        if *active_tab == 0 {
+                            s.kind.is_application()
+                        } else {
+                            s.kind.is_monitor()
+                        }
+                    })
+                    .collect();
+                let selected_source = selected_source_id
+                    .as_deref()
+                    .and_then(|id| sources.iter().find(|s| s.id == id));
+                let can_share_audio = selected_source
+                    .is_some_and(|s| s.kind.is_application() && s.supports_audio);
+                let is_wayland_app = selected_source.is_some_and(|s| {
+                    matches!(s.kind, ScreenShareTargetKind::PortalApplication { .. })
+                });
+
+                let tab_btn = |id: &'static str, tab_idx: usize, label: String, cx: &mut Context<Self>| {
+                    let is_sel = *active_tab == tab_idx;
+                    div()
+                        .id(id)
+                        .flex_1()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(8.0))
+                        .cursor_pointer()
+                        .bg(if is_sel { palette.accent } else { palette.input_bg })
+                        .border_1()
+                        .border_color(if is_sel { palette.accent } else { palette.border })
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if is_sel { palette.accent_fg } else { palette.text_primary })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(ActiveModal::StartScreenShare {
+                                active_tab,
+                                sources,
+                                selected_source_id,
+                                ..
+                            }) = &mut this.modal
+                            {
+                                *active_tab = tab_idx;
+                                *selected_source_id = sources
+                                    .iter()
+                                    .find(|s| {
+                                        if tab_idx == 0 {
+                                            s.kind.is_application()
+                                        } else {
+                                            s.kind.is_monitor()
+                                        }
+                                    })
+                                    .map(|s| s.id.clone());
+                                cx.notify();
+                            }
+                        }))
+                        .child(label)
+                };
+
+                let mut source_list = div()
+                    .id("modal-screen-source-list")
+                    .max_h(px(260.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0));
+
+                if let Some(err_msg) = error {
+                    source_list = source_list.child(
+                        div()
+                            .p(px(12.0))
+                            .rounded(px(8.0))
+                            .bg(palette.input_bg)
+                            .border_1()
+                            .border_color(palette.warning)
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.warning)
+                                    .child(err_msg.clone()),
+                            )
+                            .children(permission_denied.then(|| {
+                                primary_button(
+                                    "modal-screen-req-perm",
+                                    "Request Screen Recording Permission",
+                                    palette,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.request_screen_permission_and_refresh(cx);
+                                }))
+                            })),
+                    );
+                } else if filtered.is_empty() {
+                    source_list = source_list.child(
+                        div()
+                            .py(px(16.0))
+                            .text_xs()
+                            .text_color(palette.text_muted)
+                            .child(if *active_tab == 0 {
+                                "No shareable applications detected. Click Refresh to rescan."
+                            } else {
+                                "No monitors detected. Click Refresh to rescan."
+                            }),
+                    );
+                } else {
+                    for (idx, src) in filtered.iter().enumerate() {
+                        let is_sel = selected_source_id.as_deref() == Some(src.id.as_str());
+                        let src_id = src.id.clone();
+                        let icon = if src.kind.is_monitor() { "🖥" } else { "▣" };
+                        let sub = match &src.kind {
+                            ScreenShareTargetKind::Display {
+                                width,
+                                height,
+                                is_primary,
+                                ..
+                            } => {
+                                if *is_primary {
+                                    format!("Primary Monitor · {width}x{height}")
+                                } else {
+                                    format!("Monitor · {width}x{height}")
+                                }
+                            }
+                            ScreenShareTargetKind::Application { app_id, .. } => {
+                                let aud = if src.supports_audio {
+                                    "Supports per-app audio"
+                                } else {
+                                    "Video only"
+                                };
+                                match app_id {
+                                    Some(id) if !id.is_empty() => format!("{id} · {aud}"),
+                                    _ => aud.to_string(),
+                                }
+                            }
+                            ScreenShareTargetKind::PortalMonitor => {
+                                "Opens Wayland compositor monitor picker".to_string()
+                            }
+                            ScreenShareTargetKind::PortalApplication { .. } => {
+                                "Opens Wayland compositor application picker".to_string()
+                            }
+                        };
+
+                        source_list = source_list.child(
+                            div()
+                                .id(("modal-screen-src", idx))
+                                .px(px(12.0))
+                                .py(px(9.0))
+                                .rounded(px(8.0))
+                                .cursor_pointer()
+                                .bg(if is_sel {
+                                    palette.accent_soft
+                                } else {
+                                    palette.input_bg
+                                })
+                                .border_1()
+                                .border_color(if is_sel {
+                                    palette.accent
+                                } else {
+                                    palette.border
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.0))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(ActiveModal::StartScreenShare {
+                                        selected_source_id,
+                                        ..
+                                    }) = &mut this.modal
+                                    {
+                                        *selected_source_id = Some(src_id.clone());
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(palette.text_primary)
+                                                .truncate()
+                                                .child(format!("{icon} {}", src.label)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(palette.text_muted)
+                                                .truncate()
+                                                .child(sub),
+                                        ),
+                                )
+                                .children(is_sel.then(|| {
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(palette.accent)
+                                        .child("Selected")
+                                })),
+                        );
+                    }
+                }
+
+                let audio_section = if *active_tab == 0 {
+                    let enabled = can_share_audio && *share_audio;
+                    let mut box_el = div()
+                        .p(px(10.0))
+                        .rounded(px(8.0))
+                        .bg(palette.input_bg)
+                        .border_1()
+                        .border_color(if enabled { palette.accent } else { palette.border })
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("modal-screen-audio-toggle")
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if can_share_audio
+                                        && let Some(ActiveModal::StartScreenShare {
+                                            share_audio,
+                                            ..
+                                        }) = &mut this.modal
+                                    {
+                                        *share_audio = !*share_audio;
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if can_share_audio {
+                                                    palette.text_primary
+                                                } else {
+                                                    palette.text_muted
+                                                })
+                                                .child("🔊 Share application audio"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(palette.text_muted)
+                                                .child(if can_share_audio {
+                                                    "Include isolated audio from this application alongside your screen."
+                                                } else {
+                                                    "Select an audio-capable application to share its audio."
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(10.0))
+                                        .py(px(4.0))
+                                        .rounded(px(999.0))
+                                        .bg(if enabled {
+                                            palette.accent
+                                        } else {
+                                            palette.surface_elevated
+                                        })
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if enabled {
+                                            palette.accent_fg
+                                        } else {
+                                            palette.text_muted
+                                        })
+                                        .child(if enabled { "ON" } else { "OFF" }),
+                                ),
+                        );
+
+                    if is_wayland_app && enabled {
+                        let mut audio_apps_row = div().flex().flex_row().flex_wrap().gap(px(6.0));
+                        if app_audio_sources.is_empty() {
+                            audio_apps_row = audio_apps_row.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child("No active PipeWire/PulseAudio app streams detected."),
+                            );
+                        } else {
+                            for (idx, aud) in app_audio_sources.iter().enumerate() {
+                                let is_sel = *selected_audio_app_pid == Some(aud.pid);
+                                let pid = aud.pid;
+                                audio_apps_row = audio_apps_row.child(
+                                    div()
+                                        .id(("modal-wayland-audio-app", idx))
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
+                                        .cursor_pointer()
+                                        .bg(if is_sel {
+                                            palette.accent
+                                        } else {
+                                            palette.surface_elevated
+                                        })
+                                        .text_xs()
+                                        .text_color(if is_sel {
+                                            palette.accent_fg
+                                        } else {
+                                            palette.text_primary
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(ActiveModal::StartScreenShare {
+                                                selected_audio_app_pid,
+                                                ..
+                                            }) = &mut this.modal
+                                            {
+                                                *selected_audio_app_pid = Some(pid);
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child(aud.stream_label.clone()),
+                                );
+                            }
+                        }
+                        box_el = box_el.child(audio_apps_row);
+                    }
+                    box_el
+                } else {
+                    div()
+                        .p(px(10.0))
+                        .rounded(px(8.0))
+                        .bg(palette.input_bg)
+                        .border_1()
+                        .border_color(palette.border)
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child("Application audio sharing is available when sharing a single application.")
+                };
+
+                let can_submit = selected_source.is_some();
+                modal_card(palette, "🖥 Share Screen", px(560.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(tab_btn(
+                                "modal-screen-tab-apps",
+                                0,
+                                format!("▣ Applications ({app_count})"),
+                                cx,
+                            ))
+                            .child(tab_btn(
+                                "modal-screen-tab-mons",
+                                1,
+                                format!("🖥 Monitors ({mon_count})"),
+                                cx,
+                            ))
+                            .child(
+                                secondary_button("modal-screen-refresh", "Refresh", palette)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_screen_share_modal_sources(cx);
+                                    })),
+                            ),
+                    )
+                    .child(source_list)
+                    .child(audio_section)
+                    .child(
+                        div()
+                            .pt(px(4.0))
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                secondary_button("modal-cancel", "Cancel", palette)
+                                    .on_click(cx.listener(|this, _, _, cx| this.close_modal(cx))),
+                            )
+                            .child(
+                                primary_button("modal-screen-submit", "Start Sharing", palette)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if can_submit {
+                                            this.submit_screen_share_modal(cx);
+                                        }
                                     })),
                             ),
                     )

@@ -20,7 +20,7 @@ cargo test -p streuen-chat-cli
 ## Highlights & Configuration
 
 - **5 tabs:** `[1] Home`, `[2] Direct Messages`, `[3] Channels` (Text `#`, Voice `🔊`, Video `📹`), `[4] Settings` (Identity & Network + 18 Audio/Video/DSP controls + live Mic/Speaker/Camera tests), `[5] Help`.
-- **Pop-out call windows:** Active call video is never rendered inside the terminal—press `o` / `Ctrl+O` to pop out a native GPUI video call window, and `Shift+O` to close/dock it while keeping the call live.
+- **Pop-out call windows & screen sharing:** Active call video/screen shares are never rendered inside the terminal—press `s` / `Ctrl+E` to share a monitor or application (with optional per-app audio), `w` to watch a remote screen share (automatically popping it into the native GPUI call window), `o` / `Ctrl+O` to pop out or focus the call window, and `Shift+O` to close/dock it while keeping the call live.
 - Shares `STREUEN_CHAT_DATA`, `STREUEN_PASSPHRASE`, `RUST_LOG`, `STREUEN_LOG_MAX_BYTES`, and `STREUEN_LOG_MAX_FILES` with `chat-gui`.
 
 See [`docs/clients.md`](../../docs/clients.md) for the full shortcut and environment variable reference.

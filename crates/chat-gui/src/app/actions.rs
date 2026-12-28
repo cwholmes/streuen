@@ -46,7 +46,10 @@ impl StreuenApp {
     fn apply_and_save_theme(&self, cx: &mut Context<Self>) {
         let palette = self.theme_config.palette();
         cx.set_global(palette);
-        self.call_window.set_theme(CallWindowTheme::from(palette));
+        let call_theme = CallWindowTheme::from(palette);
+        self.call_window.set_theme(call_theme);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.screen_share_windows.set_theme(call_theme);
         #[cfg(not(target_arch = "wasm32"))]
         self.theme_config.save(&self.theme_path);
         #[cfg(target_arch = "wasm32")]

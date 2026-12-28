@@ -18,13 +18,15 @@ pub mod runtime;
 
 pub use app::ChatApp;
 pub use call::{
-    ActiveCallSnapshot, CallParticipant, CallReadHandle, CallSignalAction, DEFAULT_MEDIA_MAX_HOPS,
-    EncryptedMediaKind, MediaFrameWire, MediaLane, MediaRelayRouter, PacketOrderDecision,
-    VideoFrame,
+    ActiveCallLight, ActiveCallSnapshot, CallParticipant, CallReadHandle, CallSignalAction,
+    DEFAULT_MEDIA_MAX_HOPS, EncryptedMediaKind, MediaFrameWire, MediaLane, MediaRelayRouter,
+    MediaTrack, PacketOrderDecision, VideoFrame,
 };
 pub use discovery::{ContactTicket, PairingTicket};
 pub use media::{
-    AUDIO_FRAME_DURATION_MS, DeviceInventory, JitterBufferStats, MediaDeviceInfo, MediaDeviceKind,
+    AUDIO_FRAME_DURATION_MS, AppAudioSource, AudioTrack, DeviceInventory, JitterBufferStats,
+    MediaDeviceInfo, MediaDeviceKind, ScreenCaptureError, ScreenPermissionStatus,
+    ScreenShareConfig, ScreenShareSource, ScreenShareTargetKind,
 };
 #[cfg(feature = "libp2p-backend")]
 pub use network::default_network_backend;

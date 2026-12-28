@@ -17,7 +17,9 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Paragraph, Widget},
 };
-use streuen_chat::{ActiveCallSnapshot, DeviceInventory, app::ToApp};
+use streuen_chat::{
+    ActiveCallSnapshot, AppAudioSource, DeviceInventory, ScreenShareSource, app::ToApp,
+};
 use streuen_storage::{ConversationId, UserId};
 
 use crate::event::{self, AppEvent, EventSender};
@@ -97,7 +99,7 @@ impl State {
         let contacts_len = chat_app.contacts().len();
         let channels_len = chat_app.channels().len();
 
-        let active_call = chat_app.active_call_light().map(|(s, _, _)| s);
+        let active_call = chat_app.active_call_light().map(|l| l.snapshot);
         let active_call_banner = format_active_call_banner(active_call.as_ref());
 
         let mut nav_bar = nav::NavBar::default();
@@ -154,6 +156,33 @@ impl State {
     pub fn set_call_window_open(&mut self, open: bool) {
         self.call_window_open = open;
         self.channels.set_call_window_open(open);
+    }
+
+    pub fn open_screen_share_picker(
+        &mut self,
+        sources: Vec<ScreenShareSource>,
+        app_audio_sources: Vec<AppAudioSource>,
+        default_audio: bool,
+        error: Option<String>,
+    ) {
+        self.select_tab(ActiveTab::Channels);
+        self.channels
+            .open_screen_share_picker(sources, app_audio_sources, default_audio, error);
+    }
+
+    pub fn update_screen_share_picker_sources(
+        &mut self,
+        sources: Vec<ScreenShareSource>,
+        app_audio_sources: Vec<AppAudioSource>,
+        error: Option<String>,
+    ) {
+        self.channels
+            .update_screen_share_picker_sources(sources, app_audio_sources, error);
+    }
+
+    pub fn open_watch_screen_share_picker(&mut self) -> Option<UserId> {
+        self.select_tab(ActiveTab::Channels);
+        self.channels.open_watch_screen_share_picker()
     }
 
     pub fn active_tab(&self) -> ActiveTab {
@@ -234,6 +263,9 @@ impl State {
                     self.status =
                         format!("Call roster updated in {conversation_id} ({count} in call)");
                 }
+                ToApp::ScreenShareEnded { reason, .. } => {
+                    self.status = format!("Screen share stopped: {reason}");
+                }
                 ToApp::MessageReceived {
                     conversation_id, ..
                 } => {
@@ -252,7 +284,7 @@ impl State {
             }
         }
 
-        self.active_call = chat_app.active_call_light().map(|(s, _, _)| s);
+        self.active_call = chat_app.active_call_light().map(|l| l.snapshot);
         let active_call_banner = format_active_call_banner(self.active_call.as_ref());
         self.nav_bar.update_counts(
             contacts_len,
@@ -392,6 +424,12 @@ impl Handler for State {
                     KeyCode::Char('v' | 'V') if call.channel_kind.supports_video() => {
                         return event_sender.send(AppEvent::ToggleVideo);
                     }
+                    KeyCode::Char('e' | 'E') => {
+                        if call.local_screen_sharing {
+                            return event_sender.send(AppEvent::StopScreenShare);
+                        }
+                        return event_sender.send(AppEvent::OpenScreenSharePicker);
+                    }
                     KeyCode::Char('o' | 'O') => return event_sender.send(AppEvent::PopOutCall),
                     KeyCode::Char('x' | 'X') => return event_sender.send(AppEvent::DropCall),
                     _ => {}
@@ -406,15 +444,26 @@ impl Handler for State {
                         KeyCode::Char('v') if call.channel_kind.supports_video() => {
                             return event_sender.send(AppEvent::ToggleVideo);
                         }
+                        KeyCode::Char('s') if self.active_tab != ActiveTab::Settings => {
+                            if call.local_screen_sharing {
+                                return event_sender.send(AppEvent::StopScreenShare);
+                            }
+                            return event_sender.send(AppEvent::OpenScreenSharePicker);
+                        }
+                        KeyCode::Char('w') => {
+                            return event_sender.send(AppEvent::OpenWatchScreenSharePicker);
+                        }
                         KeyCode::Char('o') => return event_sender.send(AppEvent::PopOutCall),
                         KeyCode::Char('x') => return event_sender.send(AppEvent::DropCall),
                         _ => {}
                     }
-                } else if key_event.modifiers == KeyModifiers::SHIFT
-                    && matches!(key_event.code, KeyCode::Char('O'))
-                    && self.call_window_open
-                {
-                    return event_sender.send(AppEvent::DockCallWindow);
+                } else if key_event.modifiers == KeyModifiers::SHIFT {
+                    if matches!(key_event.code, KeyCode::Char('O')) && self.call_window_open {
+                        return event_sender.send(AppEvent::DockCallWindow);
+                    }
+                    if matches!(key_event.code, KeyCode::Char('W')) {
+                        return event_sender.send(AppEvent::StopWatchingAllScreenShares);
+                    }
                 }
             }
         }

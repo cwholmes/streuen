@@ -258,7 +258,7 @@ impl Component for App {
                 true
             }
             AppMsg::PopOutCall => {
-                let Some((snap, _, _)) = self.chat_app.active_call_light() else {
+                let Some(light) = self.chat_app.active_call_light() else {
                     self.status_message =
                         Some("Join a voice or video call first to pop it out".to_string());
                     return true;
@@ -268,7 +268,7 @@ impl Component for App {
                     return true;
                 }
                 let config = CallWindowConfig::for_call(
-                    &snap,
+                    &light.snapshot,
                     CallWindowTheme::dark_default(),
                     "Dock to App",
                 );
@@ -285,6 +285,13 @@ impl Component for App {
                             CallCommand::ToggleVideo => AppMsg::ToggleVideo,
                             CallCommand::DropCall => AppMsg::DropCall,
                             CallCommand::WindowClosed => AppMsg::CallWindowClosed,
+                            CallCommand::OpenScreenSharePicker
+                            | CallCommand::StopScreenShare
+                            | CallCommand::WatchScreenShare(_)
+                            | CallCommand::StopWatchingScreenShare(_)
+                            | CallCommand::ToggleScreenAudioMute(_)
+                            | CallCommand::PopOutScreenShare(_)
+                            | CallCommand::ScreenShareWindowClosed(_) => continue,
                         };
                         link.send_message(msg);
                     }
@@ -369,7 +376,8 @@ impl Component for App {
                 }
 
                 let mut deafened = false;
-                if let Some((call, _, _)) = active_light {
+                if let Some(light) = active_light {
+                    let call = light.snapshot;
                     deafened = call.local_deafened;
                     if call.channel_kind.supports_video() && call.local_video_enabled {
                         let settings = self.chat_app.media_settings();
@@ -506,7 +514,7 @@ impl Component for App {
         let call_counts: BTreeMap<ConversationId, usize> = self.chat_app.all_call_counts();
         let active_call: Option<ActiveCallSnapshot> = if call_popped_out {
             // Avoid cloning RGB frames when the popped-out call window owns video rendering.
-            self.chat_app.active_call_light().map(|(snap, _, _)| snap)
+            self.chat_app.active_call_light().map(|l| l.snapshot)
         } else {
             self.chat_app.active_call()
         };

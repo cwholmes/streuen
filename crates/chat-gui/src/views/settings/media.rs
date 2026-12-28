@@ -568,6 +568,57 @@ impl StreuenApp {
                         cx,
                     )),
             )
+            // Screen Sharing Settings
+            .child(
+                card_container(palette)
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette.text_primary)
+                            .child("Screen Sharing"),
+                    )
+                    .child(stepper_row(
+                        "screen-res",
+                        "Max Screen Resolution",
+                        s.screen_share_resolution.label().to_string(),
+                        media_action(|n| {
+                            n.screen_share_resolution = n.screen_share_resolution.prev()
+                        }),
+                        media_action(|n| {
+                            n.screen_share_resolution = n.screen_share_resolution.next()
+                        }),
+                        cx,
+                    ))
+                    .child(stepper_row(
+                        "screen-fps",
+                        "Screen Frame Rate",
+                        format!("{} FPS", s.screen_share_fps),
+                        media_action(|n| n.prev_screen_share_fps()),
+                        media_action(|n| n.next_screen_share_fps()),
+                        cx,
+                    ))
+                    .child(stepper_row(
+                        "screen-bitrate",
+                        "Screen Bitrate Target",
+                        format!("{} kbps", s.screen_share_bitrate_kbps),
+                        media_action(|n| n.prev_screen_share_bitrate()),
+                        media_action(|n| n.next_screen_share_bitrate()),
+                        cx,
+                    ))
+                    .child(toggle_row(
+                        "screen-audio-default",
+                        "Share Application Audio by Default",
+                        s.screen_share_audio_default,
+                        media_action(|n| {
+                            n.screen_share_audio_default = !n.screen_share_audio_default
+                        }),
+                        cx,
+                    )),
+            )
     }
 }
 

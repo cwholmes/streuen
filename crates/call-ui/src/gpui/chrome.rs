@@ -79,6 +79,7 @@ impl GpuiCallWindowView {
     pub(super) fn render_header(
         &self,
         call: &ActiveCallSnapshot,
+        is_fullscreen: bool,
         theme: CallWindowTheme,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -134,16 +135,38 @@ impl GpuiCallWindowView {
                     ),
             )
             .child(
-                action_pill(
-                    "call-win-header-dock",
-                    format!("↙ {}", self.dock_button_label),
-                    hsla(theme.surface_elevated),
-                    hsla(theme.text_primary),
-                    hsla(theme.border),
-                )
-                .on_click(cx.listener(|this, _, window, _| {
-                    this.dock_window(window);
-                })),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        action_pill(
+                            "call-win-header-fullscreen",
+                            if is_fullscreen {
+                                "↙ Exit Fullscreen"
+                            } else {
+                                "⛶ Fullscreen"
+                            },
+                            hsla(theme.surface_elevated),
+                            hsla(theme.text_primary),
+                            hsla(theme.border),
+                        )
+                        .on_click(cx.listener(|_, _, window, _| {
+                            window.toggle_fullscreen();
+                        })),
+                    )
+                    .child(
+                        action_pill(
+                            "call-win-header-dock",
+                            format!("↙ {}", self.dock_button_label),
+                            hsla(theme.surface_elevated),
+                            hsla(theme.text_primary),
+                            hsla(theme.border),
+                        )
+                        .on_click(cx.listener(|this, _, window, _| {
+                            this.dock_window(window);
+                        })),
+                    ),
             )
     }
 
@@ -272,6 +295,37 @@ impl GpuiCallWindowView {
                                     this.commands.send(CallCommand::ToggleVideo);
                                 }))
                             }))
+                            .child(
+                                action_pill(
+                                    "call-win-screen-share",
+                                    if call.local_screen_sharing {
+                                        "🖥 Stop Share"
+                                    } else {
+                                        "🖥 Share Screen"
+                                    },
+                                    if call.local_screen_sharing {
+                                        hsla(theme.accent)
+                                    } else {
+                                        surface_elevated
+                                    },
+                                    if call.local_screen_sharing {
+                                        hsla(theme.accent_fg)
+                                    } else {
+                                        text_primary
+                                    },
+                                    border,
+                                )
+                                .on_click(cx.listener({
+                                    let sharing = call.local_screen_sharing;
+                                    move |this, _, _, _| {
+                                        if sharing {
+                                            this.commands.send(CallCommand::StopScreenShare);
+                                        } else {
+                                            this.commands.send(CallCommand::OpenScreenSharePicker);
+                                        }
+                                    }
+                                })),
+                            )
                             .child(
                                 action_pill(
                                     "call-win-drop",

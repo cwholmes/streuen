@@ -212,11 +212,12 @@ pub enum MediaStreamLifecycle {
     },
 }
 
-/// Dedicated media-stream sinks passed to [`NetworkBackend::start`] so real-time audio and video
-/// streams bypass the control-plane event queue completely.
+/// Dedicated media-stream sinks passed to [`NetworkBackend::start`] so real-time audio, camera
+/// video, and screen-share streams bypass the control-plane event queue completely.
 pub struct MediaStreamSinks {
     pub audio_tx: UnboundedSender<MediaStreamLifecycle>,
     pub video_tx: UnboundedSender<MediaStreamLifecycle>,
+    pub screen_tx: UnboundedSender<MediaStreamLifecycle>,
 }
 
 /// Low-level commands sent from the transport-agnostic `SyncEngine` / `MediaPlane` to a [`NetworkBackend`].

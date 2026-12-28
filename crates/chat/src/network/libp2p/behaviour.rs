@@ -75,6 +75,7 @@ impl ChatBehaviour {
         media_opener: MediaStreamOpener,
         audio_lifecycle_tx: UnboundedSender<MediaStreamLifecycle>,
         video_lifecycle_tx: UnboundedSender<MediaStreamLifecycle>,
+        screen_lifecycle_tx: UnboundedSender<MediaStreamLifecycle>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let local_peer_id = keypair.public().to_peer_id();
 
@@ -120,6 +121,7 @@ impl ChatBehaviour {
                 media_opener,
                 audio_lifecycle_tx,
                 video_lifecycle_tx,
+                screen_lifecycle_tx,
             ),
             relay_client: relay_client.into(),
             kad: Some(kad).into(),

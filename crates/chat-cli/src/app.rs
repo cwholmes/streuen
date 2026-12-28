@@ -139,6 +139,15 @@ impl App {
             | AppEvent::ToggleMute
             | AppEvent::ToggleDeafen
             | AppEvent::ToggleVideo
+            | AppEvent::OpenScreenSharePicker
+            | AppEvent::RefreshScreenShareSources
+            | AppEvent::StartScreenShare(_)
+            | AppEvent::StopScreenShare
+            | AppEvent::OpenWatchScreenSharePicker
+            | AppEvent::WatchScreenShare(_)
+            | AppEvent::StopWatchingScreenShare(_)
+            | AppEvent::StopWatchingAllScreenShares
+            | AppEvent::ToggleScreenAudioMute(_)
             | AppEvent::PopOutCall
             | AppEvent::DockCallWindow
             | AppEvent::CallWindowClosed => self.handle_call_event(event),
@@ -486,14 +495,144 @@ impl App {
                     .ui_state
                     .set_status(format!("Video toggle failed: {e}")),
             },
+            AppEvent::OpenScreenSharePicker => {
+                if self.chat_app.active_call_light().is_none() {
+                    self.ui_state
+                        .set_status("Join a voice or video call first to share your screen".to_string());
+                    return;
+                }
+                let default_audio = self.chat_app.media_settings().screen_share_audio_default;
+                let app_audio_sources = self.chat_app.enumerate_app_audio_sources();
+                match self.chat_app.enumerate_screen_share_sources() {
+                    Ok(sources) => {
+                        self.ui_state.open_screen_share_picker(
+                            sources,
+                            app_audio_sources,
+                            default_audio,
+                            None,
+                        );
+                    }
+                    Err(err) => {
+                        let _ = self.chat_app.request_screen_permission();
+                        self.ui_state.open_screen_share_picker(
+                            Vec::new(),
+                            app_audio_sources,
+                            default_audio,
+                            Some(err.to_string()),
+                        );
+                    }
+                }
+            }
+            AppEvent::RefreshScreenShareSources => {
+                let app_audio_sources = self.chat_app.enumerate_app_audio_sources();
+                match self.chat_app.enumerate_screen_share_sources() {
+                    Ok(sources) => {
+                        self.ui_state
+                            .update_screen_share_picker_sources(sources, app_audio_sources, None);
+                    }
+                    Err(err) => {
+                        self.ui_state.update_screen_share_picker_sources(
+                            Vec::new(),
+                            app_audio_sources,
+                            Some(err.to_string()),
+                        );
+                    }
+                }
+            }
+            AppEvent::StartScreenShare(config) => match self.chat_app.start_screen_share(config) {
+                Ok(_) => {
+                    self.ui_state.sync_from_app(&self.chat_app, &[]);
+                    self.ui_state
+                        .set_status("Screen sharing started ([s] to stop)".to_string());
+                }
+                Err(e) => self
+                    .ui_state
+                    .set_status(format!("Screen share failed: {e}")),
+            },
+            AppEvent::StopScreenShare => match self.chat_app.stop_screen_share() {
+                Ok(_) => {
+                    self.ui_state.sync_from_app(&self.chat_app, &[]);
+                    self.ui_state.set_status("Stopped screen sharing".to_string());
+                }
+                Err(e) => self
+                    .ui_state
+                    .set_status(format!("Stop screen share failed: {e}")),
+            },
+            AppEvent::OpenWatchScreenSharePicker => {
+                if let Some(single_uid) = self.ui_state.open_watch_screen_share_picker() {
+                    self.handle_call_event(AppEvent::WatchScreenShare(single_uid));
+                } else if self
+                    .chat_app
+                    .active_call_light()
+                    .is_some_and(|l| {
+                        let me = self.chat_app.user_id();
+                        !l.snapshot
+                            .participants
+                            .iter()
+                            .any(|p| p.user_id != me && p.screen_sharing)
+                    })
+                {
+                    self.ui_state
+                        .set_status("No other call members are currently sharing a screen".to_string());
+                }
+            }
+            AppEvent::WatchScreenShare(uid) => match self.chat_app.watch_screen_share(uid) {
+                Ok(_) => {
+                    self.ui_state.sync_from_app(&self.chat_app, &[]);
+                    // In the CLI, watching a screen share automatically pops it into the call window.
+                    self.handle_call_event(AppEvent::PopOutCall);
+                    self.ui_state
+                        .set_status("Watching screen share in call window".to_string());
+                }
+                Err(e) => self
+                    .ui_state
+                    .set_status(format!("Watch screen share failed: {e}")),
+            },
+            AppEvent::StopWatchingScreenShare(uid) => {
+                match self.chat_app.stop_watching_screen_share(&uid) {
+                    Ok(_) => {
+                        self.ui_state.sync_from_app(&self.chat_app, &[]);
+                        self.ui_state
+                            .set_status("Stopped watching screen share".to_string());
+                    }
+                    Err(e) => self
+                        .ui_state
+                        .set_status(format!("Stop watching failed: {e}")),
+                }
+            }
+            AppEvent::StopWatchingAllScreenShares => {
+                if let Some(light) = self.chat_app.active_call_light() {
+                    for uid in light.snapshot.watched_screen_shares {
+                        let _ = self.chat_app.stop_watching_screen_share(&uid);
+                    }
+                    self.ui_state.sync_from_app(&self.chat_app, &[]);
+                    self.ui_state
+                        .set_status("Stopped watching screen shares".to_string());
+                }
+            }
+            AppEvent::ToggleScreenAudioMute(uid) => {
+                match self.chat_app.toggle_screen_share_audio_mute(&uid) {
+                    Ok(muted) => {
+                        self.ui_state.sync_from_app(&self.chat_app, &[]);
+                        self.ui_state.set_status(if muted {
+                            "Muted screen share audio".to_string()
+                        } else {
+                            "Unmuted screen share audio".to_string()
+                        });
+                    }
+                    Err(e) => self
+                        .ui_state
+                        .set_status(format!("Screen audio mute toggle failed: {e}")),
+                }
+            }
             AppEvent::PopOutCall => {
-                let Some((snap, _, _)) = self.chat_app.active_call_light() else {
+                let Some(light) = self.chat_app.active_call_light() else {
                     self.ui_state
                         .set_status("Join a voice or video call first to pop it out".to_string());
                     return;
                 };
                 let config = CallWindowConfig::for_call(
-                    &snap,
+                    &light.snapshot,
                     CallWindowTheme::dark_default(),
                     "Return to Terminal",
                 );
@@ -506,6 +645,17 @@ impl App {
                         CallCommand::ToggleMute => AppEvent::ToggleMute,
                         CallCommand::ToggleDeafen => AppEvent::ToggleDeafen,
                         CallCommand::ToggleVideo => AppEvent::ToggleVideo,
+                        CallCommand::OpenScreenSharePicker => AppEvent::OpenScreenSharePicker,
+                        CallCommand::StopScreenShare => AppEvent::StopScreenShare,
+                        CallCommand::WatchScreenShare(uid) => AppEvent::WatchScreenShare(uid),
+                        CallCommand::StopWatchingScreenShare(uid) => {
+                            AppEvent::StopWatchingScreenShare(uid)
+                        }
+                        CallCommand::ToggleScreenAudioMute(uid) => {
+                            AppEvent::ToggleScreenAudioMute(uid)
+                        }
+                        CallCommand::PopOutScreenShare(_) => AppEvent::PopOutCall,
+                        CallCommand::ScreenShareWindowClosed(_) => return,
                         CallCommand::DropCall => AppEvent::DropCall,
                         CallCommand::WindowClosed => AppEvent::CallWindowClosed,
                     };

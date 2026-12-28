@@ -427,3 +427,90 @@ async fn tui_voice_video_channel_call_and_media_settings_workflows() {
 
     chat_app.drop_call().unwrap();
 }
+
+#[tokio::test]
+async fn cli_screen_share_picker_and_voice_call_popout_flow() {
+    use streuen_chat::{ScreenShareSource, ScreenShareTargetKind};
+
+    let (backend, mock_state) = MockCallWindowBackend::new();
+    let mut app = App::with_chat_app_and_call_window_backend(new_offline_chat_app("Me"), backend);
+
+    // Join a Voice channel (screen sharing must work in Voice channels too!).
+    let (voice_id, _) = app
+        .chat_app
+        .create_channel_with_kind("voice-demo".into(), ChannelKind::Voice)
+        .unwrap();
+    app.handle_app_event(AppEvent::JoinCall(voice_id));
+
+    // Open the Screen Share Picker with mock monitor & app sources.
+    let sources = vec![
+        ScreenShareSource {
+            id: "display:1".into(),
+            label: "Display 1 (Primary, 2560x1440)".into(),
+            kind: ScreenShareTargetKind::Display {
+                display_id: "1".into(),
+                width: 2560,
+                height: 1440,
+                is_primary: true,
+            },
+            supports_audio: false,
+        },
+        ScreenShareSource {
+            id: "app:123".into(),
+            label: "Firefox — Demo".into(),
+            kind: ScreenShareTargetKind::Application {
+                pid: 123,
+                app_id: Some("org.mozilla.firefox".into()),
+                app_name: "Firefox".into(),
+                window_id: None,
+                window_title: Some("Demo".into()),
+            },
+            supports_audio: true,
+        },
+    ];
+    app.ui_state
+        .open_screen_share_picker(sources, Vec::new(), false, None);
+
+    let (mut tx, mut rx) = EventSender::new_test_channel();
+
+    // Render picker cleanly on a standard terminal size.
+    let mut terminal = Terminal::new(TestBackend::new(110, 32)).unwrap();
+    terminal
+        .draw(|f| f.render_widget(&app.ui_state, f.area()))
+        .unwrap();
+
+    // Switch to Applications tab with Tab, toggle Share Application Audio with Space, submit with Enter.
+    app.ui_state.handle_key(&mut tx, key(KeyCode::Tab)).unwrap();
+    app.ui_state
+        .handle_key(&mut tx, key(KeyCode::Char(' ')))
+        .unwrap();
+    app.ui_state
+        .handle_key(&mut tx, key(KeyCode::Enter))
+        .unwrap();
+
+    match rx.try_recv().unwrap() {
+        Event::App(AppEvent::StartScreenShare(cfg)) => {
+            assert_eq!(cfg.source_id, "app:123");
+            assert!(cfg.effective_share_audio());
+        }
+        other => panic!("expected AppEvent::StartScreenShare, got {other:?}"),
+    }
+
+    // Pop out call window after starting external screen share and verify screen frame visibility.
+    app.chat_app
+        .start_external_screen_share("Firefox".into(), true)
+        .unwrap();
+    let frame = streuen_chat::media::generate_test_pattern_frame(48, 28, 3, 20, false);
+    app.chat_app.push_external_screen_frame(frame.clone());
+    app.handle_app_event(AppEvent::PopOutCall);
+    assert!(app.call_window.is_open());
+    let ds = mock_state.last_data_source.lock().unwrap().clone().unwrap();
+    assert_eq!(ds.local_screen_frame(), Some(frame));
+
+    // StopScreenShare command from call window routes cleanly to CLI event loop.
+    mock_state.emit_command(CallCommand::StopScreenShare);
+    match app.events.next().await.unwrap() {
+        Event::App(AppEvent::StopScreenShare) => {}
+        other => panic!("expected AppEvent::StopScreenShare, got {other:?}"),
+    }
+}

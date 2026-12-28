@@ -30,6 +30,7 @@
 - [x] Topology-aware, zero-decryption peer-relayed E2EE call forwarding (`MediaRelayRouter`) with O(1) dedup and stale-video dropping.
 - [x] 20 ms `cpal` audio capture/playback, DSP (gain, HPF, echo ducking, AGC, VAD), RFC 3550 adaptive jitter buffer (40–160 ms + PLC), and macOS AVFoundation HD camera capture + off-thread JPEG encode/decode.
 - [x] Shared pop-out call window library (`streuen-call-ui`) across GPUI native, GPUI WASM overlay, CLI lazy GPUI host, and Yew WASM modal.
+- [x] End-to-end encrypted screen sharing of whole monitors or single applications (with optional isolated per-application audio) across macOS (`ScreenCaptureKit`), Windows (WGC + WASAPI process loopback), and Linux (X11 `x11rb` & Wayland `xdg-desktop-portal` + PipeWire) in both Voice and Video channels, with opt-in viewer subscriptions, auto pop-out into the CLI call window, and inline / dedicated-window / fullscreen viewing in native `chat-gui`.
 - [x] Four client targets: native desktop `chat-gui` (with customizable Light/Dark + accent/surface themes), terminal `chat-cli`, and `chat-web` (both Yew DOM and GPUI WebGPU/WebGL2 WASM).
 
 ---

@@ -16,13 +16,18 @@ use gpui::{
     Subscription, actions, prelude::*,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use streuen_call_ui::gpui::GpuiEmbeddedBackend;
+use streuen_call_ui::gpui::{GpuiEmbeddedBackend, GpuiScreenShareEmbeddedBackend};
 #[cfg(target_arch = "wasm32")]
 use streuen_call_ui::gpui::GpuiOverlayBackend;
+#[cfg(not(target_arch = "wasm32"))]
+use streuen_call_ui::ScreenShareWindowController;
 use streuen_call_ui::{
     CallCommand, CallWindowController, gpui::GpuiVideoTextureCache,
 };
-use streuen_chat::{ActiveCallSnapshot, CallParticipant, ChatApp, DeviceInventory, NetworkAddr};
+use streuen_chat::{
+    ActiveCallSnapshot, AppAudioSource, CallParticipant, ChatApp, DeviceInventory, NetworkAddr,
+    ScreenShareSource,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use streuen_storage::FileStorage;
 use streuen_storage::{
@@ -47,6 +52,7 @@ actions!(
         ToggleCallMute,
         ToggleCallDeafen,
         ToggleCallVideo,
+        ToggleScreenShare,
         PopOutActiveCall,
         DockActiveCallWindow,
         DropActiveCall,
@@ -77,6 +83,8 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("ctrl-u", ToggleCallMute, Some(APP_KEY_CONTEXT)),
         KeyBinding::new("ctrl-f", ToggleCallDeafen, Some(APP_KEY_CONTEXT)),
         KeyBinding::new("ctrl-shift-v", ToggleCallVideo, Some(APP_KEY_CONTEXT)),
+        KeyBinding::new("ctrl-shift-s", ToggleScreenShare, Some(APP_KEY_CONTEXT)),
+        KeyBinding::new("cmd-shift-s", ToggleScreenShare, Some(APP_KEY_CONTEXT)),
         KeyBinding::new("ctrl-o", PopOutActiveCall, Some(APP_KEY_CONTEXT)),
         KeyBinding::new("cmd-shift-o", PopOutActiveCall, Some(APP_KEY_CONTEXT)),
         KeyBinding::new("ctrl-shift-o", DockActiveCallWindow, Some(APP_KEY_CONTEXT)),
@@ -130,6 +138,17 @@ pub enum ActiveModal {
     ChangeDisplayName {
         input: Entity<TextInput>,
     },
+    StartScreenShare {
+        /// 0 = Applications, 1 = Monitors
+        active_tab: usize,
+        sources: Vec<ScreenShareSource>,
+        app_audio_sources: Vec<AppAudioSource>,
+        selected_source_id: Option<String>,
+        share_audio: bool,
+        selected_audio_app_pid: Option<u32>,
+        permission_denied: bool,
+        error: Option<String>,
+    },
 }
 
 pub struct StreuenApp {
@@ -170,13 +189,21 @@ pub struct StreuenApp {
     pub(crate) call_participants: HashMap<ConversationId, Vec<CallParticipant>>,
     pub(crate) active_call: Option<ActiveCallSnapshot>,
 
-    // Popped-out call window controller & inbound command bridge
+    // Popped-out call window controller & dedicated per-sharer screen-share window controller
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) call_window: CallWindowController<GpuiEmbeddedBackend>,
     #[cfg(target_arch = "wasm32")]
     pub(crate) call_window: CallWindowController<GpuiOverlayBackend>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) screen_share_windows: ScreenShareWindowController<GpuiScreenShareEmbeddedBackend>,
     pub(crate) call_window_cmd_tx: mpsc::Sender<CallCommand>,
     pub(crate) call_window_cmd_rx: mpsc::Receiver<CallCommand>,
+    /// When set, renders this user's screen share in full-viewport theater + OS fullscreen mode.
+    pub(crate) fullscreen_screen_share: Option<UserId>,
+    /// Tracks whether we toggled OS fullscreen on entering inline fullscreen so Exit restores it.
+    pub(crate) fullscreen_entered_os: bool,
+    /// Whether to show our own local screen-share preview tile inline while sharing.
+    pub(crate) show_local_screen_preview: bool,
 
     #[cfg(target_arch = "wasm32")]
     pub(crate) web_audio_ctx: Option<web_sys::AudioContext>,
@@ -399,8 +426,15 @@ impl StreuenApp {
             call_window: CallWindowController::new(GpuiEmbeddedBackend::new()),
             #[cfg(target_arch = "wasm32")]
             call_window: CallWindowController::new(GpuiOverlayBackend::new()),
+            #[cfg(not(target_arch = "wasm32"))]
+            screen_share_windows: ScreenShareWindowController::new(
+                GpuiScreenShareEmbeddedBackend::new(),
+            ),
             call_window_cmd_tx,
             call_window_cmd_rx,
+            fullscreen_screen_share: None,
+            fullscreen_entered_os: false,
+            show_local_screen_preview: true,
             #[cfg(target_arch = "wasm32")]
             web_audio_ctx: None,
             #[cfg(target_arch = "wasm32")]
@@ -469,6 +503,10 @@ impl StreuenApp {
 impl Drop for StreuenApp {
     fn drop(&mut self) {
         self.call_window.dock();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.screen_share_windows.dock_all();
+        }
     }
 }
 

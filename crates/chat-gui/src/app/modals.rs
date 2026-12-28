@@ -1,4 +1,5 @@
 use gpui::{Context, Focusable, Window, prelude::*};
+use streuen_chat::{ScreenPermissionStatus, ScreenShareConfig, ScreenShareTargetKind};
 use streuen_storage::ChannelKind;
 
 use crate::text_input::{TextInput, TextInputEvent};
@@ -104,6 +105,156 @@ impl StreuenApp {
         self._modal_subscriptions = vec![sub];
         self.modal = Some(ActiveModal::ChangeDisplayName { input });
         cx.notify();
+    }
+
+    pub fn open_screen_share_modal(&mut self, cx: &mut Context<Self>) {
+        if self.active_call.is_none() {
+            self.status_message = "Join a voice or video call first to share your screen".to_string();
+            cx.notify();
+            return;
+        }
+        self._modal_subscriptions.clear();
+        let default_audio = self.media_settings.screen_share_audio_default;
+        let perm = self.chat_app.screen_permission_status();
+        let permission_denied = perm == ScreenPermissionStatus::Denied;
+        let app_audio_sources = self.chat_app.enumerate_app_audio_sources();
+        let selected_audio_app_pid = app_audio_sources.first().map(|a| a.pid);
+
+        match self.chat_app.enumerate_screen_share_sources() {
+            Ok(sources) => {
+                let has_apps = sources.iter().any(|s| s.kind.is_application());
+                let active_tab = if has_apps { 0 } else { 1 };
+                let selected_source_id = sources
+                    .iter()
+                    .find(|s| {
+                        if active_tab == 0 {
+                            s.kind.is_application()
+                        } else {
+                            s.kind.is_monitor()
+                        }
+                    })
+                    .map(|s| s.id.clone());
+                self.modal = Some(ActiveModal::StartScreenShare {
+                    active_tab,
+                    sources,
+                    app_audio_sources,
+                    selected_source_id,
+                    share_audio: default_audio,
+                    selected_audio_app_pid,
+                    permission_denied: false,
+                    error: None,
+                });
+            }
+            Err(err) => {
+                self.modal = Some(ActiveModal::StartScreenShare {
+                    active_tab: 0,
+                    sources: Vec::new(),
+                    app_audio_sources,
+                    selected_source_id: None,
+                    share_audio: default_audio,
+                    selected_audio_app_pid,
+                    permission_denied,
+                    error: Some(err.to_string()),
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn refresh_screen_share_modal_sources(&mut self, cx: &mut Context<Self>) {
+        let prev_tab = match &self.modal {
+            Some(ActiveModal::StartScreenShare { active_tab, .. }) => *active_tab,
+            _ => 0,
+        };
+        let prev_audio = match &self.modal {
+            Some(ActiveModal::StartScreenShare { share_audio, .. }) => *share_audio,
+            _ => self.media_settings.screen_share_audio_default,
+        };
+        let perm = self.chat_app.screen_permission_status();
+        let permission_denied = perm == ScreenPermissionStatus::Denied;
+        let app_audio_sources = self.chat_app.enumerate_app_audio_sources();
+        let selected_audio_app_pid = app_audio_sources.first().map(|a| a.pid);
+
+        match self.chat_app.enumerate_screen_share_sources() {
+            Ok(sources) => {
+                let selected_source_id = sources
+                    .iter()
+                    .find(|s| {
+                        if prev_tab == 0 {
+                            s.kind.is_application()
+                        } else {
+                            s.kind.is_monitor()
+                        }
+                    })
+                    .map(|s| s.id.clone());
+                self.modal = Some(ActiveModal::StartScreenShare {
+                    active_tab: prev_tab,
+                    sources,
+                    app_audio_sources,
+                    selected_source_id,
+                    share_audio: prev_audio,
+                    selected_audio_app_pid,
+                    permission_denied: false,
+                    error: None,
+                });
+            }
+            Err(err) => {
+                self.modal = Some(ActiveModal::StartScreenShare {
+                    active_tab: prev_tab,
+                    sources: Vec::new(),
+                    app_audio_sources,
+                    selected_source_id: None,
+                    share_audio: prev_audio,
+                    selected_audio_app_pid,
+                    permission_denied,
+                    error: Some(err.to_string()),
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn request_screen_permission_and_refresh(&mut self, cx: &mut Context<Self>) {
+        let _ = self.chat_app.request_screen_permission();
+        self.refresh_screen_share_modal_sources(cx);
+    }
+
+    pub fn submit_screen_share_modal(&mut self, cx: &mut Context<Self>) {
+        let cfg = match &self.modal {
+            Some(ActiveModal::StartScreenShare {
+                sources,
+                app_audio_sources,
+                selected_source_id,
+                share_audio,
+                selected_audio_app_pid,
+                ..
+            }) => {
+                let Some(sel_id) = selected_source_id.as_deref() else {
+                    return;
+                };
+                let Some(src) = sources.iter().find(|s| s.id == sel_id) else {
+                    return;
+                };
+                let mut cfg = ScreenShareConfig::from_source(src, *share_audio);
+                if matches!(cfg.target, ScreenShareTargetKind::PortalApplication { .. })
+                    && cfg.share_audio
+                    && let Some(pid) = *selected_audio_app_pid
+                {
+                    let app_name = app_audio_sources
+                        .iter()
+                        .find(|a| a.pid == pid)
+                        .map(|a| a.app_name.clone());
+                    cfg.target = ScreenShareTargetKind::PortalApplication {
+                        audio_app_pid: Some(pid),
+                        audio_app_name: app_name,
+                    };
+                }
+                cfg
+            }
+            _ => return,
+        };
+        self.close_modal(cx);
+        self.start_screen_share(cfg, cx);
     }
 
     pub fn submit_connect_or_pair_modal(&mut self, cx: &mut Context<Self>) {

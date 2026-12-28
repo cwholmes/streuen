@@ -159,10 +159,57 @@ pub const SUPPORTED_SAMPLE_RATES: [u32; 3] = [16_000, 24_000, 48_000];
 pub const SUPPORTED_VIDEO_FPS: [u8; 5] = [5, 10, 15, 24, 30];
 /// Supported video bitrate targets (kbps).
 pub const SUPPORTED_VIDEO_BITRATES_KBPS: [u32; 5] = [150, 300, 500, 1000, 2000];
+/// Supported screen-share bitrate targets (kbps).
+pub const SUPPORTED_SCREEN_BITRATES_KBPS: [u32; 4] = [500, 1000, 2000, 4000];
 
 const DEFAULT_SAMPLE_RATE_HZ: u32 = 16_000;
 const DEFAULT_VIDEO_FPS: u8 = 15;
 const DEFAULT_VIDEO_BITRATE_KBPS: u32 = 1000;
+const DEFAULT_SCREEN_FPS: u8 = 15;
+const DEFAULT_SCREEN_BITRATE_KBPS: u32 = 2000;
+
+/// Maximum capture resolution cap for screen sharing (aspect ratio is preserved without cropping).
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub enum ScreenShareResolution {
+    #[default]
+    Hd720p,
+    FullHd1080p,
+}
+
+impl ScreenShareResolution {
+    pub const ALL: [Self; 2] = [Self::Hd720p, Self::FullHd1080p];
+
+    /// Maximum bounding box `(max_width, max_height)` in pixels.
+    pub fn max_dimensions(self) -> (u16, u16) {
+        match self {
+            Self::Hd720p => (1280, 720),
+            Self::FullHd1080p => (1920, 1080),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Hd720p => "1280x720 (720p)",
+            Self::FullHd1080p => "1920x1080 (1080p)",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        cycle_slice(&Self::ALL, self, 0, true)
+    }
+
+    pub fn prev(self) -> Self {
+        cycle_slice(&Self::ALL, self, 0, false)
+    }
+}
+
+impl fmt::Display for ScreenShareResolution {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
 
 fn cycle_slice<T: Copy + PartialEq>(values: &[T], current: T, fallback: usize, forward: bool) -> T {
     let idx = values.iter().position(|&v| v == current).unwrap_or(fallback);
@@ -216,6 +263,14 @@ pub struct MediaSettings {
     pub video_mirror: bool,
     /// Target video bitrate in kbps (`150`..=`2000`).
     pub video_bitrate_kbps: u32,
+    /// Maximum bounding resolution for screen sharing (`720p` or `1080p`).
+    pub screen_share_resolution: ScreenShareResolution,
+    /// Screen share capture frame rate (`5`, `10`, `15`, `24`, or `30` FPS).
+    pub screen_share_fps: u8,
+    /// Target screen share bitrate in kbps (`500`..=`4000`).
+    pub screen_share_bitrate_kbps: u32,
+    /// Default toggle state for sharing application audio when picking a single application.
+    pub screen_share_audio_default: bool,
 }
 
 impl Default for MediaSettings {
@@ -239,6 +294,10 @@ impl Default for MediaSettings {
             video_fps: DEFAULT_VIDEO_FPS,
             video_mirror: true,
             video_bitrate_kbps: DEFAULT_VIDEO_BITRATE_KBPS,
+            screen_share_resolution: ScreenShareResolution::Hd720p,
+            screen_share_fps: DEFAULT_SCREEN_FPS,
+            screen_share_bitrate_kbps: DEFAULT_SCREEN_BITRATE_KBPS,
+            screen_share_audio_default: false,
         }
     }
 }
@@ -257,6 +316,12 @@ impl MediaSettings {
         }
         if !SUPPORTED_VIDEO_BITRATES_KBPS.contains(&self.video_bitrate_kbps) {
             self.video_bitrate_kbps = DEFAULT_VIDEO_BITRATE_KBPS;
+        }
+        if !SUPPORTED_VIDEO_FPS.contains(&self.screen_share_fps) {
+            self.screen_share_fps = DEFAULT_SCREEN_FPS;
+        }
+        if !SUPPORTED_SCREEN_BITRATES_KBPS.contains(&self.screen_share_bitrate_kbps) {
+            self.screen_share_bitrate_kbps = DEFAULT_SCREEN_BITRATE_KBPS;
         }
     }
 
@@ -284,6 +349,32 @@ impl MediaSettings {
     pub fn prev_video_bitrate(&mut self) {
         self.video_bitrate_kbps =
             cycle_slice(&SUPPORTED_VIDEO_BITRATES_KBPS, self.video_bitrate_kbps, 3, false);
+    }
+
+    pub fn next_screen_share_fps(&mut self) {
+        self.screen_share_fps = cycle_slice(&SUPPORTED_VIDEO_FPS, self.screen_share_fps, 2, true);
+    }
+
+    pub fn prev_screen_share_fps(&mut self) {
+        self.screen_share_fps = cycle_slice(&SUPPORTED_VIDEO_FPS, self.screen_share_fps, 2, false);
+    }
+
+    pub fn next_screen_share_bitrate(&mut self) {
+        self.screen_share_bitrate_kbps = cycle_slice(
+            &SUPPORTED_SCREEN_BITRATES_KBPS,
+            self.screen_share_bitrate_kbps,
+            2,
+            true,
+        );
+    }
+
+    pub fn prev_screen_share_bitrate(&mut self) {
+        self.screen_share_bitrate_kbps = cycle_slice(
+            &SUPPORTED_SCREEN_BITRATES_KBPS,
+            self.screen_share_bitrate_kbps,
+            2,
+            false,
+        );
     }
 }
 

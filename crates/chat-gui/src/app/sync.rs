@@ -19,6 +19,25 @@ impl StreuenApp {
                 CallCommand::ToggleMute => self.toggle_mute(cx),
                 CallCommand::ToggleDeafen => self.toggle_deafen(cx),
                 CallCommand::ToggleVideo => self.toggle_video(cx),
+                CallCommand::OpenScreenSharePicker => self.open_screen_share_modal(cx),
+                CallCommand::StopScreenShare => self.stop_screen_share(cx),
+                CallCommand::WatchScreenShare(uid) => self.watch_screen_share(uid, cx),
+                CallCommand::StopWatchingScreenShare(uid) => {
+                    self.stop_watching_screen_share(&uid, cx)
+                }
+                CallCommand::ToggleScreenAudioMute(uid) => {
+                    self.toggle_screen_share_audio_mute(&uid, cx)
+                }
+                CallCommand::PopOutScreenShare(uid) => self.pop_out_screen_share(uid, None, cx),
+                CallCommand::ScreenShareWindowClosed(uid) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        self.screen_share_windows.dock(&uid);
+                    }
+                    let _ = uid;
+                    let _ = self.refresh_live_media_only();
+                    cx.notify();
+                }
                 CallCommand::DropCall => self.drop_call(cx),
                 CallCommand::WindowClosed => {
                     self.call_window
@@ -33,10 +52,11 @@ impl StreuenApp {
 
         #[cfg(target_arch = "wasm32")]
         {
-            if let Some((call, _, _)) = self.chat_app.active_call_light()
-                && call.channel_kind.supports_video()
-                && call.local_video_enabled
+            if let Some(light) = self.chat_app.active_call_light()
+                && light.snapshot.channel_kind.supports_video()
+                && light.snapshot.local_video_enabled
             {
+                let call = light.snapshot;
                 let settings = self.chat_app.media_settings();
                 let (pw, ph) = settings.video_resolution.preview_dimensions();
                 let frame = streuen_chat::media::generate_test_pattern_frame(
@@ -99,20 +119,45 @@ impl StreuenApp {
     pub(super) fn refresh_live_media_only(&mut self) -> bool {
         let mut changed = false;
 
-        // 1. Active call metadata + changed video textures only
+        // 1. Active call metadata + changed camera & screen-share textures only
         let prev_call = self.active_call.clone();
-        if let Some((snap, local_gen, remote_gens)) = self.chat_app.active_call_light() {
-            if prev_call.as_ref() != Some(&snap) {
+        if let Some(light) = self.chat_app.active_call_light() {
+            if prev_call.as_ref() != Some(&light.snapshot) {
                 changed = true;
             }
-            self.active_call = Some(snap);
+            #[cfg(not(target_arch = "wasm32"))]
+            if self
+                .screen_share_windows
+                .sync_active_call(Some(&light.snapshot), &self.local_user_id)
+            {
+                changed = true;
+            }
+            if let Some(ref fs_uid) = self.fullscreen_screen_share {
+                let valid = if fs_uid == &self.local_user_id {
+                    light.snapshot.local_screen_sharing
+                } else {
+                    light.snapshot.watched_screen_shares.contains(fs_uid)
+                        && light
+                            .snapshot
+                            .participants
+                            .iter()
+                            .any(|p| &p.user_id == fs_uid && p.screen_sharing)
+                };
+                if !valid {
+                    self.fullscreen_screen_share = None;
+                    changed = true;
+                }
+            }
+            self.active_call = Some(light.snapshot);
             if self.call_window.sync_has_active_call(true) {
                 changed = true;
             }
             if self.call_window.is_open() {
-                // Popped-out window owns GPU video rendering while open; release inline textures.
+                // Popped-out call window owns GPU rendering while open; release inline textures.
                 if self.call_video_cache.local_image.is_some()
                     || !self.call_video_cache.remote_images.is_empty()
+                    || self.call_video_cache.local_screen_image.is_some()
+                    || !self.call_video_cache.remote_screen_images.is_empty()
                 {
                     self.call_video_cache.clear();
                     changed = true;
@@ -120,10 +165,18 @@ impl StreuenApp {
             } else {
                 let chat_app = &self.chat_app;
                 if self.call_video_cache.sync(
-                    local_gen,
-                    &remote_gens,
+                    light.local_video_gen,
+                    &light.remote_video_gens,
                     || chat_app.active_call_local_frame(),
                     |uid| chat_app.active_call_remote_frame(uid),
+                ) {
+                    changed = true;
+                }
+                if self.call_video_cache.sync_screens(
+                    light.local_screen_gen,
+                    &light.remote_screen_gens,
+                    || chat_app.active_call_local_screen_frame(),
+                    |uid| chat_app.active_call_remote_screen_frame(uid),
                 ) {
                     changed = true;
                 }
@@ -132,6 +185,11 @@ impl StreuenApp {
             self.active_call = None;
             self.call_video_cache.clear();
             self.call_window.sync_has_active_call(false);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.screen_share_windows.dock_all();
+            }
+            self.fullscreen_screen_share = None;
             changed = true;
         }
 
@@ -225,6 +283,9 @@ impl StreuenApp {
                     let count = self.chat_app.call_participants_for(conversation_id).len();
                     self.status_message =
                         format!("Call roster updated in {conversation_id} ({count} in call)");
+                }
+                ToApp::ScreenShareEnded { reason, .. } => {
+                    self.status_message = format!("Screen share stopped: {reason}");
                 }
                 ToApp::MessageReceived {
                     conversation_id, ..

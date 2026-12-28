@@ -569,6 +569,10 @@ impl EngineState {
                     deafened,
                     video_enabled,
                     direct_peers,
+                    screen_sharing,
+                    screen_share_audio,
+                    screen_share_label,
+                    watching_screen_shares,
                 } => {
                     if let Some(uid) = sender_uid {
                         let existing_joined = calls
@@ -591,6 +595,10 @@ impl EngineState {
                                 joined_at_ms: existing_joined,
                                 last_seen_ms: ts,
                                 direct_peers,
+                                screen_sharing,
+                                screen_share_audio,
+                                screen_share_label,
+                                watching_screen_shares,
                             },
                         );
                         changed = true;
@@ -611,6 +619,10 @@ impl EngineState {
                     speaking,
                     audio_level,
                     direct_peers,
+                    screen_sharing,
+                    screen_share_audio,
+                    screen_share_label,
+                    watching_screen_shares,
                 } => {
                     if let Some(uid) = sender_uid {
                         let existing_joined = calls
@@ -633,6 +645,10 @@ impl EngineState {
                                 joined_at_ms: existing_joined,
                                 last_seen_ms: ts,
                                 direct_peers,
+                                screen_sharing,
+                                screen_share_audio,
+                                screen_share_label,
+                                watching_screen_shares,
                             },
                         );
                         changed = true;

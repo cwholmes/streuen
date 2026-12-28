@@ -114,14 +114,27 @@ pub(super) fn merge_roster_participants(
             .rosters
             .get(conversation_id)
             .and_then(|m| m.get(&participant.device_peer_id));
-        if prev.map(|p| (&p.muted, &p.deafened, &p.video_enabled, &p.direct_peers))
-            != Some((
-                &participant.muted,
-                &participant.deafened,
-                &participant.video_enabled,
-                &participant.direct_peers,
-            ))
-        {
+        if prev.map(|p| {
+            (
+                &p.muted,
+                &p.deafened,
+                &p.video_enabled,
+                &p.direct_peers,
+                &p.screen_sharing,
+                &p.screen_share_audio,
+                &p.screen_share_label,
+                &p.watching_screen_shares,
+            )
+        }) != Some((
+            &participant.muted,
+            &participant.deafened,
+            &participant.video_enabled,
+            &participant.direct_peers,
+            &participant.screen_sharing,
+            &participant.screen_share_audio,
+            &participant.screen_share_label,
+            &participant.watching_screen_shares,
+        )) {
             changed = true;
         }
         calls.upsert_participant(conversation_id, participant);
@@ -320,11 +333,16 @@ impl EngineState {
         let active_call_info = {
             let calls = self.shared.calls.lock().unwrap();
             calls.active_session.as_ref().map(|s| {
+                let watching_peers = calls.watched_screen_peer_ids(&s.conversation_id);
                 (
                     s.conversation_id.clone(),
                     s.muted,
                     s.deafened,
                     s.video_enabled,
+                    s.screen_sharing,
+                    s.screen_share_audio,
+                    s.screen_share_label.clone(),
+                    watching_peers,
                 )
             })
         };
@@ -343,16 +361,25 @@ impl EngineState {
             if is_call_chan {
                 let direct_peers: Vec<PeerId> = self.connected_peers.iter().copied().collect();
                 let action = match &active_call_info {
-                    Some((active_cid, muted, deafened, video_enabled))
-                        if active_cid == &conversation_id =>
-                    {
-                        CallSignalAction::Join {
-                            muted: *muted,
-                            deafened: *deafened,
-                            video_enabled: *video_enabled,
-                            direct_peers,
-                        }
-                    }
+                    Some((
+                        active_cid,
+                        muted,
+                        deafened,
+                        video_enabled,
+                        screen_sharing,
+                        screen_share_audio,
+                        screen_share_label,
+                        watching_screen_shares,
+                    )) if active_cid == &conversation_id => CallSignalAction::Join {
+                        muted: *muted,
+                        deafened: *deafened,
+                        video_enabled: *video_enabled,
+                        direct_peers,
+                        screen_sharing: *screen_sharing,
+                        screen_share_audio: *screen_share_audio,
+                        screen_share_label: screen_share_label.clone(),
+                        watching_screen_shares: watching_screen_shares.clone(),
+                    },
                     _ => CallSignalAction::QueryState,
                 };
                 self.send_request(

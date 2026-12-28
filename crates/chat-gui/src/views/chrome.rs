@@ -398,6 +398,37 @@ impl StreuenApp {
                     }))
                     .child(
                         pill_button(
+                            "global-call-screen-share",
+                            if call.local_screen_sharing {
+                                "🖥 Stop Share"
+                            } else {
+                                "🖥 Share"
+                            },
+                            if call.local_screen_sharing {
+                                palette.accent
+                            } else {
+                                palette.surface_bg
+                            },
+                            if call.local_screen_sharing {
+                                palette.accent_fg
+                            } else {
+                                palette.text_primary
+                            },
+                            palette.border,
+                        )
+                        .on_click(cx.listener({
+                            let sharing = call.local_screen_sharing;
+                            move |this, _, _, cx| {
+                                if sharing {
+                                    this.stop_screen_share(cx);
+                                } else {
+                                    this.open_screen_share_modal(cx);
+                                }
+                            }
+                        })),
+                    )
+                    .child(
+                        pill_button(
                             "global-call-popout",
                             if self.is_call_popped_out() {
                                 "↗ Window"

@@ -9,6 +9,8 @@
 //!   in-window overlay slot for single-window environments such as `gpui_platform_web` on WASM.
 
 mod chrome;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod screen_window;
 mod stage;
 pub mod video;
 pub mod view;
@@ -33,6 +35,10 @@ use crate::{
     CallWindowHandle, CallWindowTheme,
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use screen_window::{
+    GpuiScreenShareEmbeddedBackend, GpuiScreenShareWindowView, bind_screen_window_keys,
+};
 pub use video::{GpuiVideoTextureCache, video_frame_to_render_image};
 pub use view::GpuiCallWindowView;
 
@@ -44,6 +50,7 @@ actions!(
         CallWindowToggleMute,
         CallWindowToggleDeafen,
         CallWindowToggleVideo,
+        CallWindowToggleFullscreen,
         CallWindowDrop,
         CallWindowDock,
     ]
@@ -51,7 +58,7 @@ actions!(
 
 pub const CALL_WINDOW_KEY_CONTEXT: &str = "StreuenCallWindow";
 
-/// Register keyboard shortcuts scoped to popped-out GPUI call windows.
+/// Register keyboard shortcuts scoped to popped-out GPUI call windows (and dedicated screen-share windows).
 pub fn bind_call_window_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-u", CallWindowToggleMute, Some(CALL_WINDOW_KEY_CONTEXT)),
@@ -73,11 +80,23 @@ pub fn bind_call_window_keys(cx: &mut App) {
             Some(CALL_WINDOW_KEY_CONTEXT),
         ),
         KeyBinding::new("v", CallWindowToggleVideo, Some(CALL_WINDOW_KEY_CONTEXT)),
+        KeyBinding::new(
+            "ctrl-shift-f",
+            CallWindowToggleFullscreen,
+            Some(CALL_WINDOW_KEY_CONTEXT),
+        ),
+        KeyBinding::new(
+            "cmd-ctrl-f",
+            CallWindowToggleFullscreen,
+            Some(CALL_WINDOW_KEY_CONTEXT),
+        ),
         KeyBinding::new("ctrl-x", CallWindowDrop, Some(CALL_WINDOW_KEY_CONTEXT)),
         KeyBinding::new("cmd-w", CallWindowDock, Some(CALL_WINDOW_KEY_CONTEXT)),
         KeyBinding::new("ctrl-w", CallWindowDock, Some(CALL_WINDOW_KEY_CONTEXT)),
         KeyBinding::new("escape", CallWindowDock, Some(CALL_WINDOW_KEY_CONTEXT)),
     ]);
+    #[cfg(not(target_arch = "wasm32"))]
+    bind_screen_window_keys(cx);
 }
 
 pub(crate) enum WindowControlMsg {

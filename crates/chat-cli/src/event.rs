@@ -2,6 +2,7 @@ use color_eyre::eyre::{Context, OptionExt};
 use futures::{FutureExt, StreamExt};
 use ratatui::crossterm::event::Event as CrosstermEvent;
 use std::time::Duration;
+use streuen_chat::ScreenShareConfig;
 use streuen_storage::{ChannelKind, ConversationId, MediaSettings, UserId};
 use tokio::sync::mpsc;
 
@@ -54,6 +55,15 @@ pub enum AppEvent {
     ToggleMute,
     ToggleDeafen,
     ToggleVideo,
+    OpenScreenSharePicker,
+    RefreshScreenShareSources,
+    StartScreenShare(ScreenShareConfig),
+    StopScreenShare,
+    OpenWatchScreenSharePicker,
+    WatchScreenShare(UserId),
+    StopWatchingScreenShare(UserId),
+    StopWatchingAllScreenShares,
+    ToggleScreenAudioMute(UserId),
     PopOutCall,
     DockCallWindow,
     CallWindowClosed,

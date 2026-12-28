@@ -17,29 +17,37 @@ use super::waker_queue::WakerQueue;
 use crate::call::MediaLane;
 use crate::network::MediaStreamLifecycle;
 
-/// Persistent binary media stream protocol for low-latency voice.
+/// Persistent binary media stream protocol for low-latency voice and screen-share audio.
 pub const MEDIA_AUDIO_PROTOCOL: StreamProtocol = StreamProtocol::new("/streuen/media-audio/0.1.0");
 
-/// Persistent binary media stream protocol for video frames (isolated from voice to prevent HOL blocking).
+/// Persistent binary media stream protocol for camera video frames (isolated from voice to prevent HOL blocking).
 pub const MEDIA_VIDEO_PROTOCOL: StreamProtocol = StreamProtocol::new("/streuen/media-video/0.1.0");
+
+/// Persistent binary media stream protocol for screen-share video frames (isolated from camera & voice).
+pub const MEDIA_SCREEN_PROTOCOL: StreamProtocol = StreamProtocol::new("/streuen/media-screen/0.1.0");
 
 fn protocol_for_lane(lane: MediaLane) -> StreamProtocol {
     match lane {
         MediaLane::Audio => MEDIA_AUDIO_PROTOCOL,
         MediaLane::Video => MEDIA_VIDEO_PROTOCOL,
+        MediaLane::Screen => MEDIA_SCREEN_PROTOCOL,
     }
 }
 
-/// Inbound upgrade advertising both `/streuen/media-audio/0.1.0` and `/streuen/media-video/0.1.0`.
+/// Inbound upgrade advertising audio, camera video, and screen-share persistent media protocols.
 #[derive(Clone, Debug, Default)]
 pub struct MediaInboundUpgrade;
 
 impl UpgradeInfo for MediaInboundUpgrade {
     type Info = StreamProtocol;
-    type InfoIter = [StreamProtocol; 2];
+    type InfoIter = [StreamProtocol; 3];
 
     fn protocol_info(&self) -> Self::InfoIter {
-        [MEDIA_AUDIO_PROTOCOL, MEDIA_VIDEO_PROTOCOL]
+        [
+            MEDIA_AUDIO_PROTOCOL,
+            MEDIA_VIDEO_PROTOCOL,
+            MEDIA_SCREEN_PROTOCOL,
+        ]
     }
 }
 
@@ -49,7 +57,9 @@ impl InboundUpgrade<Stream> for MediaInboundUpgrade {
     type Future = future::Ready<Result<Self::Output, Self::Error>>;
 
     fn upgrade_inbound(self, socket: Stream, info: Self::Info) -> Self::Future {
-        let lane = if info == MEDIA_VIDEO_PROTOCOL {
+        let lane = if info == MEDIA_SCREEN_PROTOCOL {
+            MediaLane::Screen
+        } else if info == MEDIA_VIDEO_PROTOCOL {
             MediaLane::Video
         } else {
             MediaLane::Audio
@@ -129,13 +139,15 @@ impl std::fmt::Debug for MediaHandlerOut {
     }
 }
 
-/// Thin per-connection handler that negotiates persistent audio & video substreams
+/// Thin per-connection handler that negotiates persistent audio, video, and screen-share substreams
 /// and hands the raw `libp2p::Stream` immediately to the independent media loops.
 pub struct MediaStreamHandler {
     audio_open_requested: bool,
     video_open_requested: bool,
+    screen_open_requested: bool,
     audio_opening: bool,
     video_opening: bool,
+    screen_opening: bool,
     outbound_events: VecDeque<MediaHandlerOut>,
 }
 
@@ -144,8 +156,10 @@ impl MediaStreamHandler {
         Self {
             audio_open_requested: false,
             video_open_requested: false,
+            screen_open_requested: false,
             audio_opening: false,
             video_opening: false,
+            screen_opening: false,
             outbound_events: VecDeque::new(),
         }
     }
@@ -175,6 +189,11 @@ impl ConnectionHandler for MediaStreamHandler {
                     self.video_open_requested = true;
                 }
             }
+            MediaHandlerIn::OpenOutbound(MediaLane::Screen) => {
+                if !self.screen_opening {
+                    self.screen_open_requested = true;
+                }
+            }
         }
     }
 
@@ -198,6 +217,7 @@ impl ConnectionHandler for MediaStreamHandler {
                 match lane {
                     MediaLane::Audio => self.audio_opening = false,
                     MediaLane::Video => self.video_opening = false,
+                    MediaLane::Screen => self.screen_opening = false,
                 }
                 self.outbound_events
                     .push_back(MediaHandlerOut::OutboundOpened { lane, stream });
@@ -207,6 +227,7 @@ impl ConnectionHandler for MediaStreamHandler {
                 match lane {
                     MediaLane::Audio => self.audio_opening = false,
                     MediaLane::Video => self.video_opening = false,
+                    MediaLane::Screen => self.screen_opening = false,
                 }
                 self.outbound_events
                     .push_back(MediaHandlerOut::OutboundFailed { lane });
@@ -225,7 +246,7 @@ impl ConnectionHandler for MediaStreamHandler {
             return Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(ev));
         }
 
-        // Prioritize opening audio substreams ahead of video.
+        // Prioritize opening audio substreams ahead of camera video and screen share.
         if self.audio_open_requested {
             self.audio_open_requested = false;
             self.audio_opening = true;
@@ -246,18 +267,28 @@ impl ConnectionHandler for MediaStreamHandler {
                 ),
             });
         }
+        if self.screen_open_requested {
+            self.screen_open_requested = false;
+            self.screen_opening = true;
+            return Poll::Ready(ConnectionHandlerEvent::OutboundSubstreamRequest {
+                protocol: SubstreamProtocol::new(
+                    MediaOutboundUpgrade(MediaLane::Screen),
+                    MediaLane::Screen,
+                ),
+            });
+        }
 
         Poll::Pending
     }
 }
 
-/// `NetworkBehaviour` that negotiates persistent `/streuen/media-audio/0.1.0` and
-/// `/streuen/media-video/0.1.0` substreams and immediately hands the opened `libp2p::Stream`
-/// handles (boxed as [`crate::network::BoxedMediaStream`]) to independent Audio and Video loops.
+/// `NetworkBehaviour` that negotiates persistent audio, video, and screen-share substreams
+/// and immediately hands opened `libp2p::Stream` handles to independent media lane loops.
 pub struct MediaStreamBehaviour {
     opener: MediaStreamOpener,
     audio_lifecycle_tx: UnboundedSender<MediaStreamLifecycle>,
     video_lifecycle_tx: UnboundedSender<MediaStreamLifecycle>,
+    screen_lifecycle_tx: UnboundedSender<MediaStreamLifecycle>,
     connected_peers: HashMap<Libp2pPeerId, usize>,
 }
 
@@ -266,11 +297,13 @@ impl MediaStreamBehaviour {
         opener: MediaStreamOpener,
         audio_lifecycle_tx: UnboundedSender<MediaStreamLifecycle>,
         video_lifecycle_tx: UnboundedSender<MediaStreamLifecycle>,
+        screen_lifecycle_tx: UnboundedSender<MediaStreamLifecycle>,
     ) -> Self {
         Self {
             opener,
             audio_lifecycle_tx,
             video_lifecycle_tx,
+            screen_lifecycle_tx,
             connected_peers: HashMap::new(),
         }
     }
@@ -279,6 +312,7 @@ impl MediaStreamBehaviour {
         match lane {
             MediaLane::Audio => &self.audio_lifecycle_tx,
             MediaLane::Video => &self.video_lifecycle_tx,
+            MediaLane::Screen => &self.screen_lifecycle_tx,
         }
     }
 }
