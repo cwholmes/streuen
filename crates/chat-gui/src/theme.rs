@@ -192,6 +192,7 @@ pub struct ThemePalette {
     pub warning_fg: Hsla,
 
     pub danger: Hsla,
+    pub danger_soft: Hsla,
     pub danger_fg: Hsla,
 
     pub msg_self_author: Hsla,
@@ -432,6 +433,7 @@ impl ThemePalette {
         let warning_fg = c(if is_dark { 0x451A03 } else { 0xFFFFFF });
 
         let danger = c(danger_hex);
+        let danger_soft = with_alpha(danger_hex, if is_dark { 0.18 } else { 0.13 });
         let danger_fg = c(0xFFFFFF);
 
         let msg_self_author = success;
@@ -463,6 +465,7 @@ impl ThemePalette {
             warning,
             warning_fg,
             danger,
+            danger_soft,
             danger_fg,
             msg_self_author,
             msg_peer_author,

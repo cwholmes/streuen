@@ -3,6 +3,7 @@
 use gpui::{Context, Div, FontWeight, Hsla, Pixels, Rgba, SharedString, Stateful, div, prelude::*, px};
 use streuen_chat::ActiveCallSnapshot;
 
+use super::icons::{ICON_TOOLTIP_DELAY, IconKind, render_icon, tooltip_view};
 use super::view::GpuiCallWindowView;
 use crate::{CallCommand, CallWindowTheme, RgbaColor, format_call_telemetry};
 
@@ -39,6 +40,37 @@ pub(super) fn action_pill(
         .items_center()
         .justify_center()
         .child(label.into())
+}
+
+pub(super) fn icon_action_pill(
+    id: impl Into<gpui::ElementId>,
+    icon: IconKind,
+    tooltip: impl Into<SharedString>,
+    bg: Hsla,
+    fg: Hsla,
+    border: Hsla,
+    theme: CallWindowTheme,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .size(px(32.0))
+        .rounded(px(8.0))
+        .cursor_pointer()
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .hover(|s| s.opacity(0.9))
+        .flex()
+        .items_center()
+        .justify_center()
+        .tooltip_show_delay(ICON_TOOLTIP_DELAY)
+        .tooltip(tooltip_view(
+            tooltip,
+            hsla(theme.surface_elevated),
+            hsla(theme.border),
+            hsla(theme.text_primary),
+        ))
+        .child(render_icon(icon, px(16.0), fg))
 }
 
 pub(super) fn vu_meter(
@@ -181,10 +213,8 @@ impl GpuiCallWindowView {
         let surface_elevated = hsla(theme.surface_elevated);
         let text_primary = hsla(theme.text_primary);
         let text_muted = hsla(theme.text_muted);
-        let warning = hsla(theme.warning);
-        let warning_fg = hsla(theme.warning_fg);
-        let success = hsla(theme.success);
-        let success_fg = hsla(theme.success_fg);
+        let danger = hsla(theme.danger);
+        let danger_soft = Hsla { a: 0.18, ..danger };
 
         div()
             .w_full()
@@ -224,84 +254,103 @@ impl GpuiCallWindowView {
                             .items_center()
                             .gap(px(8.0))
                             .child(
-                                action_pill(
+                                icon_action_pill(
                                     "call-win-mute",
                                     if call.local_muted {
-                                        "🔇 Unmute"
+                                        IconKind::MicOff
                                     } else {
-                                        "🎙 Mute"
+                                        IconKind::Mic
                                     },
+                                    if call.local_muted { "Unmute" } else { "Mute" },
                                     if call.local_muted {
-                                        warning
+                                        danger_soft
                                     } else {
                                         surface_elevated
                                     },
                                     if call.local_muted {
-                                        warning_fg
+                                        danger
                                     } else {
                                         text_primary
                                     },
-                                    border,
+                                    if call.local_muted { danger } else { border },
+                                    theme,
                                 )
                                 .on_click(cx.listener(|this, _, _, _| {
                                     this.commands.send(CallCommand::ToggleMute);
                                 })),
                             )
                             .child(
-                                action_pill(
+                                icon_action_pill(
                                     "call-win-deafen",
                                     if call.local_deafened {
-                                        "🔕 Undeafen"
+                                        IconKind::HeadphonesOff
                                     } else {
-                                        "🔊 Deafen"
+                                        IconKind::Headphones
                                     },
                                     if call.local_deafened {
-                                        warning
+                                        "Undeafen"
+                                    } else {
+                                        "Deafen"
+                                    },
+                                    if call.local_deafened {
+                                        danger_soft
                                     } else {
                                         surface_elevated
                                     },
                                     if call.local_deafened {
-                                        warning_fg
+                                        danger
                                     } else {
                                         text_primary
                                     },
-                                    border,
+                                    if call.local_deafened { danger } else { border },
+                                    theme,
                                 )
                                 .on_click(cx.listener(|this, _, _, _| {
                                     this.commands.send(CallCommand::ToggleDeafen);
                                 })),
                             )
                             .children(is_video.then(|| {
-                                action_pill(
+                                icon_action_pill(
                                     "call-win-video",
                                     if call.local_video_enabled {
-                                        "📹 Cam On"
+                                        IconKind::Video
                                     } else {
-                                        "📹 Cam Off"
+                                        IconKind::VideoOff
                                     },
                                     if call.local_video_enabled {
-                                        success
+                                        "Turn Camera Off"
                                     } else {
+                                        "Turn Camera On"
+                                    },
+                                    if call.local_video_enabled {
                                         surface_elevated
+                                    } else {
+                                        danger_soft
                                     },
                                     if call.local_video_enabled {
-                                        success_fg
-                                    } else {
                                         text_primary
+                                    } else {
+                                        danger
                                     },
-                                    border,
+                                    if call.local_video_enabled {
+                                        border
+                                    } else {
+                                        danger
+                                    },
+                                    theme,
                                 )
                                 .on_click(cx.listener(|this, _, _, _| {
                                     this.commands.send(CallCommand::ToggleVideo);
                                 }))
                             }))
                             .child(
-                                action_pill(
+                                icon_action_pill(
                                     "call-win-screen-share",
+                                    IconKind::ScreenShare,
                                     if call.local_screen_sharing {
-                                        "🖥 Stop Share"
+                                        "Stop Sharing"
                                     } else {
-                                        "🖥 Share Screen"
+                                        "Share Screen"
                                     },
                                     if call.local_screen_sharing {
                                         hsla(theme.accent)
@@ -313,7 +362,12 @@ impl GpuiCallWindowView {
                                     } else {
                                         text_primary
                                     },
-                                    border,
+                                    if call.local_screen_sharing {
+                                        hsla(theme.accent)
+                                    } else {
+                                        border
+                                    },
+                                    theme,
                                 )
                                 .on_click(cx.listener({
                                     let sharing = call.local_screen_sharing;

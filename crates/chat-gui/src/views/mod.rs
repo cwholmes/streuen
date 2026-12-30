@@ -8,7 +8,10 @@ mod message_feed;
 mod modals;
 mod settings;
 
-use gpui::{AnyElement, Context, FontWeight, ObjectFit, Render, Window, div, img, prelude::*, px};
+use gpui::{
+    AnyElement, Context, FontWeight, MouseButton, ObjectFit, Render, Window, deferred, div, img,
+    prelude::*, px,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::Div;
 
@@ -19,8 +22,8 @@ use crate::app::{
 };
 
 pub(crate) use components::{
-    card_container, danger_button, pill_button, primary_button, secondary_button,
-    stop_click_propagation, vu_meter_bar,
+    IconButtonStyle, card_container, danger_button, icon_button, pill_button, primary_button,
+    secondary_button, stop_click_propagation, vu_meter_bar,
 };
 
 impl Render for StreuenApp {
@@ -42,6 +45,34 @@ impl Render for StreuenApp {
             .active_call
             .clone()
             .map(|call| self.render_global_call_bar(&call, palette, cx));
+
+        let channel_menu_backdrop = (self.show_channel_menu
+            && self.active_tab == ActiveTab::Channels)
+            .then(|| {
+                deferred(
+                    div()
+                        .id("ch-menu-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.show_channel_menu = false;
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, _, _, cx| {
+                                this.show_channel_menu = false;
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        ),
+                )
+                .with_priority(1)
+            });
 
         let modal_overlay = self
             .modal
@@ -152,6 +183,9 @@ impl Render for StreuenApp {
                     this.exit_fullscreen_screen_share(window, cx);
                 } else if this.modal.is_some() {
                     this.close_modal(cx);
+                } else if this.show_channel_menu {
+                    this.show_channel_menu = false;
+                    cx.notify();
                 }
             }))
             .on_action(cx.listener(|_this, _: &QuitApp, _, cx| {
@@ -187,6 +221,8 @@ impl Render for StreuenApp {
                     )
                     .child(self.render_status_bar(palette, cx)),
             )
+            // Transparent dismiss backdrop when channel options dropdown is open
+            .children(channel_menu_backdrop)
             // Centered modal overlay if open
             .children(modal_overlay)
             // Fullscreen theater overlay for an inline screen share

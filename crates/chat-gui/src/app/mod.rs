@@ -168,6 +168,7 @@ pub struct StreuenApp {
     pub(crate) active_tab: ActiveTab,
     pub(crate) settings_section: SettingsSection,
     pub(crate) show_channel_members: bool,
+    pub(crate) show_channel_menu: bool,
     pub(crate) modal: Option<ActiveModal>,
     pub(crate) status_message: String,
 
@@ -405,6 +406,7 @@ impl StreuenApp {
             active_tab: ActiveTab::Home,
             settings_section: SettingsSection::Appearance,
             show_channel_members: true,
+            show_channel_menu: false,
             modal: None,
             status_message: initial_status.to_string(),
             local_user_id,

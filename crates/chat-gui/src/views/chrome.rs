@@ -1,9 +1,10 @@
 use gpui::{Context, Div, FontWeight, div, prelude::*, px};
+use streuen_call_ui::gpui::icons::IconKind;
 use streuen_chat::ActiveCallSnapshot;
 
 use crate::app::{ActiveTab, SettingsSection, StreuenApp};
 use crate::theme::{ThemeMode, ThemePalette};
-use crate::views::{danger_button, pill_button, vu_meter_bar};
+use crate::views::{IconButtonStyle, danger_button, icon_button, pill_button, vu_meter_bar};
 
 impl StreuenApp {
     pub(super) fn render_nav_rail(
@@ -273,7 +274,7 @@ impl StreuenApp {
         cx: &mut Context<Self>,
     ) -> Div {
         let bar_accent = if call.local_muted || call.local_deafened {
-            palette.warning
+            palette.danger
         } else {
             palette.success
         };
@@ -331,90 +332,82 @@ impl StreuenApp {
                     .items_center()
                     .gap(px(8.0))
                     .child(
-                        pill_button(
+                        icon_button(
                             "global-call-mute",
                             if call.local_muted {
-                                "🔇 Unmute"
+                                IconKind::MicOff
                             } else {
-                                "🎙 Mute"
+                                IconKind::Mic
                             },
+                            if call.local_muted { "Unmute" } else { "Mute" },
                             if call.local_muted {
-                                palette.warning
+                                IconButtonStyle::danger_active(palette)
                             } else {
-                                palette.surface_bg
+                                IconButtonStyle::surface(palette.surface_bg, palette)
                             },
-                            if call.local_muted {
-                                palette.warning_fg
-                            } else {
-                                palette.text_primary
-                            },
-                            palette.border,
+                            palette,
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx))),
                     )
                     .child(
-                        pill_button(
+                        icon_button(
                             "global-call-deafen",
                             if call.local_deafened {
-                                "🔕 Undeafen"
+                                IconKind::HeadphonesOff
                             } else {
-                                "🔊 Deafen"
+                                IconKind::Headphones
                             },
                             if call.local_deafened {
-                                palette.warning
+                                "Undeafen"
                             } else {
-                                palette.surface_bg
+                                "Deafen"
                             },
                             if call.local_deafened {
-                                palette.warning_fg
+                                IconButtonStyle::danger_active(palette)
                             } else {
-                                palette.text_primary
+                                IconButtonStyle::surface(palette.surface_bg, palette)
                             },
-                            palette.border,
+                            palette,
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_deafen(cx))),
                     )
                     .children(call.channel_kind.supports_video().then(|| {
-                        pill_button(
+                        icon_button(
                             "global-call-video",
                             if call.local_video_enabled {
-                                "📹 Cam On"
+                                IconKind::Video
                             } else {
-                                "📹 Cam Off"
+                                IconKind::VideoOff
                             },
                             if call.local_video_enabled {
-                                palette.success
+                                "Turn Camera Off"
                             } else {
-                                palette.danger
+                                "Turn Camera On"
                             },
                             if call.local_video_enabled {
-                                palette.success_fg
+                                IconButtonStyle::surface(palette.surface_bg, palette)
                             } else {
-                                palette.danger_fg
+                                IconButtonStyle::danger_active(palette)
                             },
-                            gpui::transparent_black(),
+                            palette,
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_video(cx)))
                     }))
                     .child(
-                        pill_button(
+                        icon_button(
                             "global-call-screen-share",
+                            IconKind::ScreenShare,
                             if call.local_screen_sharing {
-                                "🖥 Stop Share"
+                                "Stop Sharing"
                             } else {
-                                "🖥 Share"
+                                "Share Screen"
                             },
                             if call.local_screen_sharing {
-                                palette.accent
+                                IconButtonStyle::accent_active(palette)
                             } else {
-                                palette.surface_bg
+                                IconButtonStyle::surface(palette.surface_bg, palette)
                             },
-                            if call.local_screen_sharing {
-                                palette.accent_fg
-                            } else {
-                                palette.text_primary
-                            },
-                            palette.border,
+                            palette,
                         )
                         .on_click(cx.listener({
                             let sharing = call.local_screen_sharing;
@@ -428,24 +421,20 @@ impl StreuenApp {
                         })),
                     )
                     .child(
-                        pill_button(
+                        icon_button(
                             "global-call-popout",
+                            IconKind::PopOut,
                             if self.is_call_popped_out() {
-                                "↗ Window"
+                                "Focus Window"
                             } else {
-                                "↗ Pop Out"
+                                "Pop Out"
                             },
                             if self.is_call_popped_out() {
-                                palette.accent
+                                IconButtonStyle::accent_active(palette)
                             } else {
-                                palette.surface_bg
+                                IconButtonStyle::surface(palette.surface_bg, palette)
                             },
-                            if self.is_call_popped_out() {
-                                palette.accent_fg
-                            } else {
-                                palette.text_primary
-                            },
-                            palette.border,
+                            palette,
                         )
                         .on_click(cx.listener(|this, _, window, cx| this.pop_out_call(window, cx))),
                     )

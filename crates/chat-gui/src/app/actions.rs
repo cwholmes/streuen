@@ -59,6 +59,7 @@ impl StreuenApp {
 
     pub fn select_tab(&mut self, tab: ActiveTab, cx: &mut Context<Self>) {
         self.active_tab = tab;
+        self.show_channel_menu = false;
         cx.notify();
     }
 
@@ -258,6 +259,7 @@ impl StreuenApp {
     }
 
     pub fn leave_channel(&mut self, conv_id: ConversationId, cx: &mut Context<Self>) {
+        self.show_channel_menu = false;
         match self.chat_app.leave_channel(conv_id) {
             Ok(_) => {
                 self.refresh_snapshot(&[]);

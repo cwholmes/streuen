@@ -9,6 +9,7 @@
 //!   in-window overlay slot for single-window environments such as `gpui_platform_web` on WASM.
 
 mod chrome;
+pub mod icons;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod screen_window;
 mod stage;
