@@ -111,6 +111,9 @@ pub struct LocalCallSession {
     pub muted: bool,
     pub deafened: bool,
     pub video_enabled: bool,
+    /// When `true`, video frames are supplied externally (e.g. WASM or tests) via
+    /// `push_external_video_frame` and background native capture frames are ignored.
+    pub external_video_override: bool,
     pub speaking: bool,
     pub audio_level: u8,
     pub screen_sharing: bool,

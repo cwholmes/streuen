@@ -415,6 +415,7 @@ impl ChatApp {
                 muted,
                 deafened,
                 video_enabled,
+                external_video_override: false,
                 speaking: false,
                 audio_level: 0,
                 screen_sharing: false,
@@ -658,7 +659,9 @@ impl ChatApp {
                 ));
             }
             session.video_enabled = !session.video_enabled;
-            if !session.video_enabled {
+            if session.video_enabled {
+                session.external_video_override = false;
+            } else {
                 session.local_video_frame = None;
                 session.local_video_gen = session.local_video_gen.wrapping_add(1);
             }
@@ -1177,6 +1180,7 @@ impl ChatApp {
                 if !session.video_enabled || !session.channel_kind.supports_video() {
                     return;
                 }
+                session.external_video_override = true;
                 session.local_video_frame = Some(frame.clone());
                 session.local_video_gen = session.local_video_gen.wrapping_add(1);
                 Some(session.conversation_id.clone())
@@ -1184,6 +1188,12 @@ impl ChatApp {
                 None
             }
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        if active_cid.is_some()
+            && let Some(ref handle) = self.media_handle
+        {
+            handle.set_video_enabled(false);
+        }
         if let Some(conversation_id) = active_cid {
             let bitrate = self.video_bitrate_kbps.load(Ordering::Relaxed);
             let (media_kind, payload) = encode_video_frame_for_wire(frame, bitrate);
@@ -1391,10 +1401,11 @@ impl ChatApp {
                         let frame_for_network = {
                             let connected = connected_cb.lock().unwrap();
                             let mut calls = calls_cb.lock().unwrap();
-                            let video_on = calls
-                                .active_session
-                                .as_ref()
-                                .is_some_and(|s| s.conversation_id == cid && s.video_enabled);
+                            let video_on = calls.active_session.as_ref().is_some_and(|s| {
+                                s.conversation_id == cid
+                                    && s.video_enabled
+                                    && !s.external_video_override
+                            });
                             if !video_on {
                                 return;
                             }

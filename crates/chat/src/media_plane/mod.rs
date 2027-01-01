@@ -1048,6 +1048,7 @@ mod tests {
                 muted: false,
                 deafened: false,
                 video_enabled: true,
+                external_video_override: false,
                 speaking: false,
                 audio_level: 0,
                 screen_sharing: false,
