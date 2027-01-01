@@ -1,6 +1,6 @@
 //! Native OS camera discovery, video capture loops, and standalone Settings camera preview handle.
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::sync::{
@@ -76,7 +76,7 @@ pub(super) fn discover_os_cameras() -> Vec<MediaDeviceInfo> {
                     .unwrap_or_else(|_| format!("/dev/{dev_id}"));
                 names.push((format!("/dev/{dev_id}"), name));
             }
-            names.sort_by(|a, b| a.0.cmp(&b.0));
+            names.sort();
             for (idx, (id, name)) in names.into_iter().enumerate() {
                 cams.push(MediaDeviceInfo {
                     id,
@@ -221,20 +221,10 @@ pub(super) fn run_video_capture_loop_generic(
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn capture_single_ffmpeg_frame(width: u16, height: u16, mirror: bool) -> Option<VideoFrame> {
-    #[cfg(target_os = "linux")]
-    let input_args = ["-f", "v4l2", "-i", "/dev/video0"];
-    #[cfg(not(target_os = "linux"))]
-    let input_args: [&str; 0] = [];
-
-    if input_args.is_empty() {
-        return None;
-    }
-
     let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-loglevel", "error"])
-        .args(input_args)
+    cmd.args(["-loglevel", "error", "-f", "v4l2", "-i", "/dev/video0"])
         .args([
             "-vframes",
             "1",
@@ -264,6 +254,11 @@ fn capture_single_ffmpeg_frame(width: u16, height: u16, mirror: bool) -> Option<
     Some(frame)
 }
 
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn capture_single_ffmpeg_frame(_width: u16, _height: u16, _mirror: bool) -> Option<VideoFrame> {
+    None
+}
+
 /// Standalone live camera preview test handle for the Settings panel.
 pub struct NativeCameraTestHandle {
     stop_flag: Arc<AtomicBool>,
@@ -280,10 +275,9 @@ impl NativeCameraTestHandle {
         let frame_gen = Arc::new(AtomicU64::new(0));
         let wanted_virtual = wants_virtual_camera(settings.video_device.as_deref());
 
-        let (pw, ph) = settings.video_resolution.preview_dimensions();
-
         #[cfg(target_os = "macos")]
         let (cam_opt, status) = if !wanted_virtual {
+            let (pw, ph) = settings.video_resolution.preview_dimensions();
             match macos_av::MacosCameraCapture::start(settings.video_device.as_deref(), pw, ph) {
                 Ok(cam) => {
                     let label = format!("Previewing: {} (live AVFoundation)", cam.device_name());

@@ -139,7 +139,7 @@ pub(super) fn start_wayland_screen(
                 Ok((session, pw_fd, node_id, target_dims))
             });
 
-            let (_portal_session, pw_fd, node_id, (dst_w, dst_h)) = match portal_res {
+            let (portal_session, pw_fd, node_id, (dst_w, dst_h)) = match portal_res {
                 Ok((portal_session, pw_fd, node_id, (dst_w, dst_h))) => {
                     let dup_fd = match pw_fd.try_clone() {
                         Ok(d) => d,
@@ -232,7 +232,7 @@ pub(super) fn start_wayland_screen(
 
             let _ = child.kill();
             let _ = child.wait();
-            drop(_portal_session);
+            let _ = futures::executor::block_on(portal_session.close());
         })
         .map_err(|e| ScreenCaptureError::Backend(format!("failed to spawn Wayland thread: {e}")))?;
 
