@@ -10,6 +10,11 @@ fn main() {
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
 
     if target_os == "macos" && target_arch != "wasm32" {
+        let clang_arch = match target_arch.as_str() {
+            "x86_64" => "x86_64",
+            "aarch64" => "arm64",
+            other => panic!("unsupported macOS target architecture: {other}"),
+        };
         let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
         let av_obj = out_dir.join("macos_av.o");
         let screen_obj = out_dir.join("macos_screen.o");
@@ -21,6 +26,8 @@ fn main() {
         ] {
             let status = Command::new("clang")
                 .args([
+                    "-arch",
+                    clang_arch,
                     "-c",
                     "-fobjc-arc",
                     "-O2",

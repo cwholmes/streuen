@@ -1,0 +1,260 @@
+name: Release
+
+on:
+  release:
+    types:
+      - published
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to build and attach binaries to (e.g. v0.1.0)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Keep in sync with .tool-versions and workspace Cargo.toml rust-version.
+  RUST_VERSION: "1.100.1"
+
+jobs:
+  build:
+    name: Build (${{ matrix.artifact_os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            artifact_os: linux-amd64
+            packaging: linux
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            artifact_os: linux-arm64
+            packaging: linux
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact_os: windows-amd64
+            packaging: windows
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            artifact_os: macos-amd64
+            packaging: macos
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact_os: macos-arm64
+            packaging: macos
+
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag }}
+
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            clang \
+            cmake \
+            pkg-config \
+            libasound2-dev \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libvulkan-dev \
+            libwayland-dev \
+            libx11-dev \
+            libx11-xcb-dev \
+            libxcb1-dev \
+            libxcb-randr0-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-shm0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.artifact_os }}
+
+      - name: Build CLI and GUI release binaries
+        run: cargo build --release --locked --target ${{ matrix.target }} -p streuen-chat-cli -p streuen-chat-gui
+
+      - name: Package Linux archives
+        if: matrix.packaging == 'linux'
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          TARGET: ${{ matrix.target }}
+          ARTIFACT_OS: ${{ matrix.artifact_os }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          bin_dir="target/${TARGET}/release"
+
+          for bin in streuen-chat-cli streuen-chat-gui; do
+            test -x "${bin_dir}/${bin}"
+            tar -czf "dist/${bin}-${RELEASE_TAG}-${ARTIFACT_OS}.tar.gz" -C "${bin_dir}" "${bin}"
+          done
+
+      - name: Package macOS app (.dmg) and CLI (.tar.gz)
+        if: matrix.packaging == 'macos'
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          TARGET: ${{ matrix.target }}
+          ARTIFACT_OS: ${{ matrix.artifact_os }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          bin_dir="target/${TARGET}/release"
+          app_version="${RELEASE_TAG#v}"
+
+          expected_arch="arm64"
+          if [[ "${TARGET}" == x86_64-* ]]; then
+            expected_arch="x86_64"
+          fi
+
+          for bin in streuen-chat-cli streuen-chat-gui; do
+            test -x "${bin_dir}/${bin}"
+            file_info="$(file "${bin_dir}/${bin}")"
+            echo "${file_info}"
+            echo "${file_info}" | grep -q "${expected_arch}"
+          done
+
+          # Package CLI binary (tar.gz preserves executable permissions)
+          tar -czf "dist/streuen-chat-cli-${RELEASE_TAG}-${ARTIFACT_OS}.tar.gz" -C "${bin_dir}" streuen-chat-cli
+
+          # Package GUI as a drag-and-drop Streuen.app inside a .dmg
+          app_dir="dmg_stage/Streuen.app"
+          rm -rf dmg_stage
+          mkdir -p "${app_dir}/Contents/MacOS"
+          cp "${bin_dir}/streuen-chat-gui" "${app_dir}/Contents/MacOS/streuen-chat-gui"
+          chmod +x "${app_dir}/Contents/MacOS/streuen-chat-gui"
+
+          cat > "${app_dir}/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key>
+            <string>en</string>
+            <key>CFBundleDisplayName</key>
+            <string>Streuen</string>
+            <key>CFBundleExecutable</key>
+            <string>streuen-chat-gui</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.github.streuen-chat</string>
+            <key>CFBundleInfoDictionaryVersion</key>
+            <string>6.0</string>
+            <key>CFBundleName</key>
+            <string>Streuen</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${app_version}</string>
+            <key>CFBundleVersion</key>
+            <string>${app_version}</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>12.3</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+            <key>NSCameraUsageDescription</key>
+            <string>Streuen uses your camera for end-to-end encrypted video calls.</string>
+            <key>NSMicrophoneUsageDescription</key>
+            <string>Streuen uses your microphone for end-to-end encrypted voice and video calls.</string>
+            <key>NSScreenCaptureUsageDescription</key>
+            <string>Streuen captures your screen to share it during end-to-end encrypted calls.</string>
+          </dict>
+          </plist>
+          EOF
+
+          plutil -lint "${app_dir}/Contents/Info.plist"
+          codesign --force --deep --sign - "${app_dir}"
+          codesign --verify --deep --strict "${app_dir}"
+
+          ln -s /Applications dmg_stage/Applications
+          dmg_path="dist/Streuen-${RELEASE_TAG}-${ARTIFACT_OS}.dmg"
+          for attempt in 1 2 3; do
+            if hdiutil create -volname "Streuen" -srcfolder dmg_stage -ov -format UDZO "${dmg_path}"; then
+              break
+            fi
+            if [[ "${attempt}" -eq 3 ]]; then
+              exit 1
+            fi
+            sleep 5
+          done
+
+      - name: Package Windows executables
+        if: matrix.packaging == 'windows'
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          TARGET: ${{ matrix.target }}
+          ARTIFACT_OS: ${{ matrix.artifact_os }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $binDir = "target\$env:TARGET\release"
+
+          foreach ($bin in @("streuen-chat-cli", "streuen-chat-gui")) {
+            $exePath = Join-Path $binDir "$bin.exe"
+            if (-not (Test-Path $exePath)) {
+              throw "Missing expected binary: $exePath"
+            }
+            Copy-Item -Path $exePath -Destination "dist\$bin-$env:RELEASE_TAG-$env:ARTIFACT_OS.exe" -Force
+          }
+
+      - name: Upload built artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.artifact_os }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish release assets
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          shopt -s nullglob
+          files=(*.dmg *.exe *.tar.gz)
+          test "${#files[@]}" -gt 0
+          sha256sum -- "${files[@]}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attach artifacts to GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release upload "${RELEASE_TAG}" dist/* --repo "${GITHUB_REPOSITORY}" --clobber
