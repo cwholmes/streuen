@@ -8064,6 +8064,7 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "windows 0.61.3",
+ "windows-core 0.61.2",
  "x11rb 0.13.2",
 ]
 

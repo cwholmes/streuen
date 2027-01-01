@@ -17,7 +17,7 @@ use streuen_storage::MediaSettings;
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem};
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
-use windows::Win32::Foundation::{BOOL, CloseHandle, HMODULE, HWND, LPARAM, RECT, TRUE};
+use windows::Win32::Foundation::{CloseHandle, HMODULE, HWND, LPARAM, RECT, TRUE};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
@@ -52,7 +52,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_EXSTYLE, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
     GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_TOOLWINDOW,
 };
-use windows::core::{HRESULT, Interface, PCWSTR, implement};
+use windows::core::{BOOL, HRESULT, Interface, PCWSTR, implement};
 
 use super::screen::{
     ScreenCaptureError, ScreenShareConfig, ScreenShareSource, ScreenShareTargetKind,
@@ -557,7 +557,7 @@ fn run_wgc_capture_thread(
 #[implement(IActivateAudioInterfaceCompletionHandler)]
 struct ActivationHandler {
     event: windows::Win32::Foundation::HANDLE,
-    result: Mutex<Option<Result<IAudioClient, String>>>,
+    result: Arc<Mutex<Option<Result<IAudioClient, String>>>>,
 }
 
 impl IActivateAudioInterfaceCompletionHandler_Impl for ActivationHandler_Impl {
@@ -607,7 +607,8 @@ fn run_wasapi_process_loopback_thread(
             },
         };
 
-        let mut pv = PROPVARIANT::default();
+        // Wrap in ManuallyDrop so PROPVARIANT::drop never frees our stack-allocated params pointer.
+        let mut pv = std::mem::ManuallyDrop::new(PROPVARIANT::default());
         unsafe {
             // VT_BLOB = 65
             let raw = &mut *pv.Anonymous.Anonymous;
@@ -618,9 +619,10 @@ fn run_wasapi_process_loopback_thread(
 
         let event = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }
             .map_err(|e| format!("CreateEventW failed: {e}"))?;
+        let activation_result = Arc::new(Mutex::new(None));
         let handler_impl = ActivationHandler {
             event,
-            result: Mutex::new(None),
+            result: activation_result.clone(),
         };
         let handler: IActivateAudioInterfaceCompletionHandler = handler_impl.into();
 
@@ -628,7 +630,7 @@ fn run_wasapi_process_loopback_thread(
             ActivateAudioInterfaceAsync(
                 VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
                 &IAudioClient::IID,
-                Some(&pv),
+                Some(&*pv),
                 &handler,
             )
         }
@@ -639,14 +641,7 @@ fn run_wasapi_process_loopback_thread(
             let _ = CloseHandle(event);
         }
 
-        // Prevent PROPVARIANT drop from freeing our stack-allocated params pointer.
-        std::mem::forget(pv);
-
-        let handler_ref = unsafe {
-            windows::core::AsImpl::<ActivationHandler>::as_impl(&handler)
-        };
-        let audio_client = handler_ref
-            .result
+        let audio_client = activation_result
             .lock()
             .unwrap()
             .take()

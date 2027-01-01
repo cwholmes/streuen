@@ -14,8 +14,10 @@ use streuen_storage::MediaSettings;
 
 #[cfg(target_os = "macos")]
 use super::macos_av;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use super::MediaDeviceKind;
 use super::{
-    MediaDeviceInfo, MediaDeviceKind, OutboundMediaEvent, VIRTUAL_CAMERA_ID, VIRTUAL_CAMERA_NAME,
+    MediaDeviceInfo, OutboundMediaEvent, VIRTUAL_CAMERA_ID, VIRTUAL_CAMERA_NAME,
     generate_test_pattern_frame, mirror_video_frame,
 };
 use crate::call::VideoFrame;
