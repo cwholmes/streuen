@@ -42,18 +42,20 @@ pub(super) fn list_x11_sources() -> Result<Vec<ScreenShareSource>, ScreenCapture
     {
         let mut idx = 0usize;
         for &output in &res.outputs {
-            let Ok(oinfo) = conn
+            let Some(oinfo) = conn
                 .randr_get_output_info(output, res.config_timestamp)
-                .and_then(|c| c.reply().map_err(Into::into))
+                .ok()
+                .and_then(|c| c.reply().ok())
             else {
                 continue;
             };
             if oinfo.crtc == 0 {
                 continue;
             }
-            let Ok(crtc) = conn
+            let Some(crtc) = conn
                 .randr_get_crtc_info(oinfo.crtc, res.config_timestamp)
-                .and_then(|c| c.reply().map_err(Into::into))
+                .ok()
+                .and_then(|c| c.reply().ok())
             else {
                 continue;
             };
@@ -118,16 +120,18 @@ pub(super) fn list_x11_sources() -> Result<Vec<ScreenShareSource>, ScreenCapture
         atom(b"_NET_WM_PID"),
         atom(b"_NET_WM_NAME"),
         atom(b"UTF8_STRING"),
-    ) && let Ok(reply) = conn
+    ) && let Some(reply) = conn
         .get_property(false, root, a_client_list, AtomEnum::WINDOW, 0, 1024)
-        .and_then(|c| c.reply().map_err(Into::into))
+        .ok()
+        .and_then(|c| c.reply().ok())
         && let Some(windows) = reply.value32()
     {
         let mut by_pid: HashMap<u32, ScreenShareSource> = HashMap::new();
         for win in windows {
-            let Ok(geom) = conn
+            let Some(geom) = conn
                 .get_geometry(win)
-                .and_then(|c| c.reply().map_err(Into::into))
+                .ok()
+                .and_then(|c| c.reply().ok())
             else {
                 continue;
             };
@@ -295,9 +299,10 @@ pub(super) fn start_x11_screen(
                 } else {
                     match conn
                         .get_geometry(drawable)
-                        .and_then(|c| c.reply().map_err(Into::into))
+                        .ok()
+                        .and_then(|c| c.reply().ok())
                     {
-                        Ok(g) if g.width > 0 && g.height > 0 => (0, 0, g.width, g.height),
+                        Some(g) if g.width > 0 && g.height > 0 => (0, 0, g.width, g.height),
                         _ => {
                             on_outbound(OutboundMediaEvent::ScreenShareEnded {
                                 reason: "Shared X11 window was closed".to_string(),
@@ -309,9 +314,10 @@ pub(super) fn start_x11_screen(
 
                 match conn
                     .get_image(ImageFormat::Z_PIXMAP, drawable, x, y, w, h, !0u32)
-                    .and_then(|c| c.reply().map_err(Into::into))
+                    .ok()
+                    .and_then(|c| c.reply().ok())
                 {
-                    Ok(img) => {
+                    Some(img) => {
                         let stride = w as usize * 4;
                         if let Some(vf) = scale_bgra_fit_to_rgb24(
                             &img.data,
@@ -324,13 +330,13 @@ pub(super) fn start_x11_screen(
                             on_outbound(OutboundMediaEvent::ScreenVideoFrame(vf));
                         }
                     }
-                    Err(_) if fixed_rect.is_none() => {
+                    None if fixed_rect.is_none() => {
                         on_outbound(OutboundMediaEvent::ScreenShareEnded {
                             reason: "Shared X11 window is no longer available".to_string(),
                         });
                         break;
                     }
-                    Err(_) => {}
+                    None => {}
                 }
 
                 let remaining = interval.saturating_sub(frame_start.elapsed());

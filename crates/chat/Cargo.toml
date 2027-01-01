@@ -56,7 +56,9 @@ windows = { version = "0.61.3", features = [
 ] }
 
 [target.'cfg(all(not(target_arch = "wasm32"), target_os = "linux"))'.dependencies]
-ashpd = { version = "0.14.3", default-features = false, features = ["tokio"] }
+# Use `async-io` rather than `tokio` to match `oo7` (pulled in by `gpui_platform_linux`),
+# since `ashpd` forbids enabling both runtime features simultaneously.
+ashpd = { version = "0.14.3", default-features = false, features = ["async-io", "screencast"] }
 libc = "0.2"
 x11rb = { version = "0.13.2", features = ["randr", "shm"] }
 

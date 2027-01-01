@@ -335,7 +335,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.4",
  "serde",
- "tokio",
+ "serde_repr",
  "zbus 6.9.0",
 ]
 

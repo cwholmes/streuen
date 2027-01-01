@@ -90,20 +90,7 @@ pub(super) fn start_wayland_screen(
     thread::Builder::new()
         .name("streuen-wayland-screen".into())
         .spawn(move || {
-            let rt = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt,
-                Err(e) => {
-                    let _ = init_tx.send(Err(ScreenCaptureError::Backend(format!(
-                        "tokio runtime failed: {e}"
-                    ))));
-                    return;
-                }
-            };
-
-            let portal_res = rt.block_on(async move {
+            let portal_res = futures::executor::block_on(async move {
                 let proxy = Screencast::new().await.map_err(|e| {
                     ScreenCaptureError::Backend(format!("xdg-desktop-portal unavailable: {e}"))
                 })?;
@@ -153,7 +140,7 @@ pub(super) fn start_wayland_screen(
             });
 
             let (_portal_session, pw_fd, node_id, (dst_w, dst_h)) = match portal_res {
-                Ok(v) => {
+                Ok((portal_session, pw_fd, node_id, (dst_w, dst_h))) => {
                     let dup_fd = match pw_fd.try_clone() {
                         Ok(d) => d,
                         Err(e) => {
@@ -164,7 +151,7 @@ pub(super) fn start_wayland_screen(
                         }
                     };
                     let _ = init_tx.send(Ok((dup_fd, node_id, (dst_w, dst_h))));
-                    v
+                    (portal_session, pw_fd, node_id, (dst_w, dst_h))
                 }
                 Err(err) => {
                     let _ = init_tx.send(Err(err));
@@ -201,9 +188,11 @@ pub(super) fn start_wayland_screen(
             // Clear FD_CLOEXEC on `raw_fd` in the forked child so `pipewiresrc` inherits the portal FD.
             unsafe {
                 cmd.pre_exec(move || {
-                    let flags = libc::fcntl(raw_fd, libc::F_GETFD);
+                    let flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFD) };
                     if flags >= 0 {
-                        let _ = libc::fcntl(raw_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+                        let _ = unsafe {
+                            libc::fcntl(raw_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC)
+                        };
                     }
                     Ok(())
                 });
